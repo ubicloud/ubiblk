@@ -115,7 +115,10 @@ pub fn wrap_psk_server_stream(stream: DynStream, creds: &PskCredentials) -> Resu
     let secret = creds.secret.clone();
 
     builder.set_psk_server_callback(move |_, received_identity, psk_buf| {
-        if !openssl::memcmp::eq(received_identity.unwrap_or_default(), &identity) {
+        let received_identity = received_identity.unwrap_or_default();
+        if received_identity.len() != identity.len()
+            || !openssl::memcmp::eq(received_identity, &identity)
+        {
             return Err(ErrorStack::get());
         }
 
@@ -161,6 +164,27 @@ mod tests {
     use crate::UbiblkError;
 
     use super::*;
+
+    fn handshake(server: &PskCredentials, client: &PskCredentials) -> (bool, bool) {
+        let (server_stream, client_stream) = std::os::unix::net::UnixStream::pair().unwrap();
+        let client = client.clone();
+        let client_thread = std::thread::spawn(move || {
+            wrap_psk_client_stream(Box::new(client_stream), &client).is_ok()
+        });
+        let server_ok = wrap_psk_server_stream(Box::new(server_stream), server).is_ok();
+        (server_ok, client_thread.join().unwrap())
+    }
+
+    #[test]
+    fn test_psk_handshake_checks_identity() {
+        let server = PskCredentials::new("server-identity".to_string(), vec![0xAA; 32]).unwrap();
+        assert_eq!(handshake(&server, &server), (true, true));
+
+        for identity in ["x", "server-identityx", "server-identitx"] {
+            let client = PskCredentials::new(identity.to_string(), vec![0xBB; 32]).unwrap();
+            assert_eq!(handshake(&server, &client), (false, false), "{identity}");
+        }
+    }
 
     #[test]
     fn test_debug_redacts_secret() {

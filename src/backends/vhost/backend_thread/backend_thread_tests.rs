@@ -11,7 +11,7 @@ mod tests {
     use virtio_queue::{
         desc::{split::Descriptor as SplitDescriptor, RawDescriptor},
         mock::MockSplitQueue,
-        Queue, QueueOwnedT,
+        Queue, QueueOwnedT, QueueT,
     };
     use vm_memory::{
         Address, Bytes, GuestAddress, GuestAddressSpace, GuestMemoryAtomic, GuestMemoryLoadGuard,
@@ -160,6 +160,7 @@ mod tests {
                 queue_size: 2,
                 seg_size_max: SECTOR_SIZE as u32,
                 seg_count_max: 1,
+                max_request_size: 2 * SECTOR_SIZE as u32,
                 write_through: true,
                 io_engine: v2::tuning::IoEngine::IoUring,
                 ..Default::default()
@@ -283,16 +284,16 @@ mod tests {
             0,
             GuestAddress(0),
         );
-        let idx = thread.get_request_slot(64, &req, &chain);
-        let idx_new = thread.get_request_slot(64, &req, &chain);
+        let idx = thread.get_request_slot(64, &req, &chain).unwrap();
+        let idx_new = thread.get_request_slot(64, &req, &chain).unwrap();
         assert_ne!(idx, idx_new);
         thread.put_request_slot(idx);
-        let idx2 = thread.get_request_slot(64, &req, &chain);
+        let idx2 = thread.get_request_slot(64, &req, &chain).unwrap();
         assert_eq!(idx, idx2);
     }
 
     #[test]
-    fn get_request_slot_allocates_new_when_full() {
+    fn get_request_slot_skips_used_slots() {
         let (mut thread, mem) = create_thread();
         let desc = SplitDescriptor::new(0x1000, 16, VRING_DESC_F_WRITE as u16, 0);
         let chain = build_chain(&mem, &[desc]);
@@ -303,10 +304,10 @@ mod tests {
             GuestAddress(0),
         );
         // first slot
-        let first = thread.get_request_slot(128, &req, &chain);
+        let first = thread.get_request_slot(128, &req, &chain).unwrap();
         assert_eq!(first, 0);
         // allocate second while first is still used
-        let second = thread.get_request_slot(128, &req, &chain);
+        let second = thread.get_request_slot(128, &req, &chain).unwrap();
         assert_eq!(second, 1);
     }
 
@@ -497,7 +498,9 @@ mod tests {
             0,
             GuestAddress(0x3000),
         );
-        let id = thread.get_request_slot(SECTOR_SIZE, &request, &chain);
+        let id = thread
+            .get_request_slot(SECTOR_SIZE, &request, &chain)
+            .unwrap();
         thread.request_slots[id].desc_chain = None;
         thread.io_channel.add_write(
             request.sector(),
@@ -529,7 +532,9 @@ mod tests {
             0,
             status_addr,
         );
-        let id = thread.get_request_slot(SECTOR_SIZE, &request, &chain);
+        let id = thread
+            .get_request_slot(SECTOR_SIZE, &request, &chain)
+            .unwrap();
         thread.io_channel.add_read(
             request.sector(),
             1,
@@ -734,31 +739,48 @@ mod tests {
     }
 
     #[test]
-    fn get_request_slot_allocates_larger_when_existing_too_small() {
+    fn no_large_slot_when_max_request_size_within_segment_limits() {
+        let (gm, _mem) = setup_mem();
+        let mut config = default_config("img");
+        config.tuning.max_request_size = SECTOR_SIZE as u32;
+        let device = TestBlockDevice::new(SECTOR_SIZE as u64 * 8);
+        let thread = UbiBlkBackendThread::new(
+            gm,
+            device.create_channel().unwrap(),
+            device.sector_count(),
+            device.logical_sector_size(),
+            &config,
+            BUFFER_ALIGNMENT,
+            IoTracker::new(64),
+        )
+        .unwrap();
+        assert_eq!(thread.request_slots.len(), 2);
+    }
+
+    #[test]
+    fn get_request_slot_uses_one_large_slot() {
         let (mut thread, mem) = create_thread();
         let desc = SplitDescriptor::new(0x1000, 16, VRING_DESC_F_WRITE as u16, 0);
         let chain = build_chain(&mem, &[desc]);
         let req = Request::new(
             RequestType::In,
-            vec![(GuestAddress(0x2000), 64u32)],
+            vec![(GuestAddress(0x2000), (2 * SECTOR_SIZE) as u32)],
             0,
             GuestAddress(0),
         );
+        let slots = thread.request_slots.len();
+        assert_eq!(slots, 3);
 
-        // Fill all existing slots
-        for _ in 0..thread.request_slots.len() {
-            thread.get_request_slot(64, &req, &chain);
-        }
-        // Now request a larger buffer than any existing slot — forces push path
-        let big_req = Request::new(
-            RequestType::In,
-            vec![(GuestAddress(0x2000), (SECTOR_SIZE * 4) as u32)],
-            0,
-            GuestAddress(0),
+        let idx = thread.get_request_slot(2 * SECTOR_SIZE, &req, &chain);
+        assert_eq!(idx, Some(2));
+        assert_eq!(thread.get_request_slot(2 * SECTOR_SIZE, &req, &chain), None);
+        assert_eq!(thread.get_request_slot(3 * SECTOR_SIZE, &req, &chain), None);
+        thread.put_request_slot(2);
+        assert_eq!(
+            thread.get_request_slot(2 * SECTOR_SIZE, &req, &chain),
+            Some(2)
         );
-        let idx = thread.get_request_slot(SECTOR_SIZE * 4, &big_req, &chain);
-        assert!(idx >= 2); // pushed beyond original slots
-        assert!(thread.request_slots[idx].used);
+        assert_eq!(thread.request_slots.len(), slots);
     }
 
     #[test]
@@ -977,6 +999,110 @@ mod tests {
         assert_eq!(status_val, VIRTIO_BLK_S_IOERR as u8);
         let metrics = device.metrics.read().unwrap();
         assert_eq!(metrics.writes, 0);
+    }
+
+    fn queue_read(
+        thread: &mut UbiBlkBackendThread,
+        mem: &GuestMemory,
+        len: usize,
+    ) -> (u8, Vec<u8>) {
+        let queue = MockSplitQueue::new(mem, 16);
+        let vring = setup_vring_with_queue(mem, 16, &queue);
+        let addrs = setup_queue_request(
+            mem,
+            &queue,
+            0x1000,
+            VIRTIO_BLK_T_IN,
+            0,
+            len as u32,
+            VRING_DESC_F_WRITE as u16,
+        );
+        let mut vring_guard = vring.get_mut();
+        assert!(thread.process_queue(&mut vring_guard));
+        let mut buf = vec![0u8; len];
+        mem.read(&mut buf, addrs.data).unwrap();
+        (mem.read_obj::<u8>(addrs.status).unwrap(), buf)
+    }
+
+    #[test]
+    fn process_queue_reads_request_above_segment_limits() {
+        let (mut thread, mem, device) = create_thread_with_device();
+        let pattern = vec![0xa5; 2 * SECTOR_SIZE];
+        device.write(0, &pattern, pattern.len());
+
+        let (status, data) = queue_read(&mut thread, &mem, 2 * SECTOR_SIZE);
+        assert_eq!(status, VIRTIO_BLK_S_OK as u8);
+        assert_eq!(data, pattern);
+        assert_eq!(thread.request_slots.len(), 3);
+    }
+
+    #[test]
+    fn process_queue_rejects_read_above_max_request_size() {
+        let (mut thread, mem, device) = create_thread_with_device();
+
+        let (status, _) = queue_read(&mut thread, &mem, 3 * SECTOR_SIZE);
+        assert_eq!(status, VIRTIO_BLK_S_IOERR as u8);
+        assert_eq!(device.metrics.read().unwrap().reads, 0);
+        assert_eq!(thread.request_slots.len(), 3);
+    }
+
+    #[test]
+    fn process_queue_keeps_large_request_queued_until_slot_is_free() {
+        let (mut thread, mem, device) = create_thread_with_device();
+        let desc = SplitDescriptor::new(0x1000, 16, VRING_DESC_F_WRITE as u16, 0);
+        let chain = build_chain(&mem, &[desc]);
+        let req = Request::new(
+            RequestType::In,
+            vec![(GuestAddress(0x2000), (2 * SECTOR_SIZE) as u32)],
+            0,
+            GuestAddress(0),
+        );
+        let large = thread
+            .get_request_slot(2 * SECTOR_SIZE, &req, &chain)
+            .unwrap();
+
+        let queue = MockSplitQueue::new(&mem, 16);
+        let vring = setup_vring_with_queue(&mem, 16, &queue);
+        let addrs = setup_queue_request(
+            &mem,
+            &queue,
+            0x1000,
+            VIRTIO_BLK_T_IN,
+            0,
+            (2 * SECTOR_SIZE) as u32,
+            VRING_DESC_F_WRITE as u16,
+        );
+        mem.write_obj::<u8>(0xff, addrs.status).unwrap();
+        let pattern = vec![0x3c; 2 * SECTOR_SIZE];
+        device.write(0, &pattern, pattern.len());
+
+        let mut vring_guard = vring.get_mut();
+        assert!(thread.process_queue(&mut vring_guard));
+        assert_eq!(vring_guard.get_queue().next_avail(), 0);
+        assert_eq!(mem.read_obj::<u8>(addrs.status).unwrap(), 0xff);
+        assert_eq!(device.metrics.read().unwrap().reads, 0);
+
+        // The waiting request is not parsed again until a slot is free.
+        mem.write_obj::<u32>(
+            virtio_bindings::virtio_blk::VIRTIO_BLK_T_FLUSH,
+            GuestAddress(0x1000),
+        )
+        .unwrap();
+        assert!(thread.process_queue(&mut vring_guard));
+        assert_eq!(vring_guard.get_queue().next_avail(), 0);
+        mem.write_obj::<u32>(VIRTIO_BLK_T_IN, GuestAddress(0x1000))
+            .unwrap();
+
+        thread.put_request_slot(large);
+        assert!(thread.process_queue(&mut vring_guard));
+        assert_eq!(vring_guard.get_queue().next_avail(), 1);
+        assert_eq!(
+            mem.read_obj::<u8>(addrs.status).unwrap(),
+            VIRTIO_BLK_S_OK as u8
+        );
+        let mut buf = vec![0u8; 2 * SECTOR_SIZE];
+        mem.read(&mut buf, addrs.data).unwrap();
+        assert_eq!(buf, pattern);
     }
 
     #[test]

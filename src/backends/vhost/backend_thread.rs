@@ -21,7 +21,7 @@ use nix::{
 };
 use vhost_user_backend::{bitmap::BitmapMmapRegion, VringState};
 use virtio_bindings::virtio_blk::*;
-use virtio_queue::{DescriptorChain, QueueT};
+use virtio_queue::{DescriptorChain, QueueOwnedT, QueueT};
 use vm_memory::{Bytes, GuestAddress, GuestAddressSpace, GuestMemoryAtomic, GuestMemoryLoadGuard};
 use vmm_sys_util::event::{
     new_event_consumer_and_notifier, EventConsumer, EventFlag, EventNotifier,
@@ -51,10 +51,11 @@ pub struct UbiBlkBackendThread {
     mem: GuestMemoryAtomic<GuestMemoryMmap>,
     io_channel: Box<dyn IoChannel>,
     request_slots: Vec<RequestSlot>,
+    /// Length of the request left in the queue for lack of a free slot.
+    waiting_len: Option<u64>,
     device_id: String,
     sector_count: u64,
     logical_sector_size: usize,
-    alignment: usize,
     pin_attempted: bool,
     ios_pending_signal: bool,
     io_tracker: IoTracker,
@@ -80,16 +81,21 @@ impl UbiBlkBackendThread {
         alignment: usize,
         io_tracker: IoTracker,
     ) -> Result<Self> {
-        let buf_size = config.tuning.seg_count_max * config.tuning.seg_size_max;
-        let request_slots: Vec<RequestSlot> = (0..config.tuning.queue_size)
-            .map(|_| RequestSlot {
+        // One slot per queue entry for requests within the advertised segment
+        // limits, and one for larger requests from drivers that do not
+        // negotiate them, such as edk2.
+        let buf_size = (config.tuning.seg_count_max * config.tuning.seg_size_max) as usize;
+        let max_request_size = config.tuning.max_request_size as usize;
+        let buf_sizes = std::iter::repeat_n(buf_size, config.tuning.queue_size)
+            .chain((max_request_size > buf_size).then_some(max_request_size));
+        let request_slots: Vec<RequestSlot> = buf_sizes
+            .map(|len| RequestSlot {
                 used: false,
                 request_type: RequestType::Unsupported(0),
                 buffer: Arc::new(AtomicRefCell::new(AlignedBuf::new_with_alignment(
-                    buf_size as usize,
-                    alignment,
+                    len, alignment,
                 ))),
-                len: buf_size as usize,
+                len,
                 status_addr: GuestAddress(0),
                 request_sector: 0,
                 request_len: 0,
@@ -111,10 +117,10 @@ impl UbiBlkBackendThread {
             mem,
             io_channel,
             request_slots,
+            waiting_len: None,
             device_id: config.device.device_id.clone(),
             sector_count,
             logical_sector_size,
-            alignment,
             pin_attempted: false,
             ios_pending_signal: false,
             io_tracker,
@@ -126,7 +132,7 @@ impl UbiBlkBackendThread {
         len: usize,
         request: &Request,
         desc_chain: &DescChain,
-    ) -> usize {
+    ) -> Option<usize> {
         for i in 0..self.request_slots.len() {
             if self.request_slots[i].len >= len && !self.request_slots[i].used {
                 let slot = &mut self.request_slots[i];
@@ -137,24 +143,10 @@ impl UbiBlkBackendThread {
                 slot.data_descriptors = request.data().to_vec();
                 slot.request_sector = request.sector();
                 slot.request_len = len;
-                return i;
+                return Some(i);
             }
         }
-        self.request_slots.push(RequestSlot {
-            used: true,
-            request_type: request.request_type(),
-            buffer: Arc::new(AtomicRefCell::new(AlignedBuf::new_with_alignment(
-                len,
-                self.alignment,
-            ))),
-            len,
-            request_sector: request.sector(),
-            request_len: len,
-            status_addr: request.status_addr(),
-            desc_chain: Some(desc_chain.clone()),
-            data_descriptors: request.data().to_vec(),
-        });
-        self.request_slots.len() - 1
+        None
     }
 
     pub(crate) fn put_request_slot(&mut self, idx: usize) {
@@ -288,6 +280,46 @@ impl UbiBlkBackendThread {
         Some(len as usize)
     }
 
+    /// Like get_request_slot, but completes the request with an I/O error if
+    /// no slot can hold it.
+    fn take_request_slot(
+        &mut self,
+        len: usize,
+        request: &Request,
+        desc_chain: &DescChain,
+        vring: &mut Vring<'_>,
+    ) -> Option<usize> {
+        let id = self.get_request_slot(len, request, desc_chain);
+        if id.is_none() {
+            error!("no free request buffer can hold {len} bytes");
+            self.complete_io(
+                vring,
+                desc_chain,
+                request.status_addr(),
+                VIRTIO_BLK_S_IOERR as u8,
+            );
+        }
+        id
+    }
+
+    /// Whether a read or write fits only buffers that are in use, so it
+    /// should stay in the queue until one is free.
+    fn must_wait_for_slot(&self, request: &Request) -> bool {
+        if !matches!(request.request_type(), RequestType::In | RequestType::Out) {
+            return false;
+        }
+        self.must_wait_for_len(request.total_data_len())
+    }
+
+    fn must_wait_for_len(&self, len: u64) -> bool {
+        let fits = |slot: &RequestSlot| slot.len as u64 >= len;
+        self.request_slots.iter().any(fits)
+            && !self
+                .request_slots
+                .iter()
+                .any(|slot| !slot.used && fits(slot))
+    }
+
     fn process_read(&mut self, request: &Request, desc_chain: &DescChain, vring: &mut Vring<'_>) {
         let Some(len) = self.validate_rw_request(request) else {
             self.complete_io(
@@ -299,7 +331,9 @@ impl UbiBlkBackendThread {
             return;
         };
 
-        let id = self.get_request_slot(len, request, desc_chain);
+        let Some(id) = self.take_request_slot(len, request, desc_chain, vring) else {
+            return;
+        };
 
         let sector_count = (len / SECTOR_SIZE) as u32;
         self.io_channel.add_read(
@@ -323,7 +357,9 @@ impl UbiBlkBackendThread {
             return;
         };
 
-        let id = self.get_request_slot(len, request, desc_chain);
+        let Some(id) = self.take_request_slot(len, request, desc_chain, vring) else {
+            return;
+        };
         let mem = desc_chain.memory();
         let mut pos: usize = 0;
         let mut read_from_guest_failed = false;
@@ -366,9 +402,11 @@ impl UbiBlkBackendThread {
         &mut self,
         request: &Request,
         desc_chain: &DescChain,
-        _vring: &mut Vring<'_>,
+        vring: &mut Vring<'_>,
     ) {
-        let id = self.get_request_slot(0, request, desc_chain);
+        let Some(id) = self.take_request_slot(0, request, desc_chain, vring) else {
+            return;
+        };
         self.io_channel.add_flush(id);
         self.io_tracker.add_flush(id);
     }
@@ -413,13 +451,25 @@ impl UbiBlkBackendThread {
 
     /// Handle available requests and complete I/O, returning whether the queue is busy.
     pub fn process_queue(&mut self, vring: &mut Vring<'_>) -> bool {
-        let mut busy = false;
+        self.waiting_len = self
+            .waiting_len
+            .take()
+            .filter(|&len| self.must_wait_for_len(len));
+        let mut busy = self.waiting_len.is_some();
 
-        while let Some(mut desc_chain) = vring
-            .get_queue_mut()
-            .pop_descriptor_chain(self.mem.memory())
-        {
+        while self.waiting_len.is_none() {
+            let Some(mut desc_chain) = vring
+                .get_queue_mut()
+                .pop_descriptor_chain(self.mem.memory())
+            else {
+                break;
+            };
+            busy = true;
             match Request::parse(&mut desc_chain) {
+                Ok(request) if self.must_wait_for_slot(&request) => {
+                    vring.get_queue_mut().go_to_previous_position();
+                    self.waiting_len = Some(request.total_data_len());
+                }
                 Ok(request) => match request.request_type() {
                     RequestType::In => self.process_read(&request, &desc_chain, vring),
                     RequestType::Out => self.process_write(&request, &desc_chain, vring),
@@ -442,7 +492,6 @@ impl UbiBlkBackendThread {
                     self.complete_bad_chain(vring, &desc_chain);
                 }
             }
-            busy = true;
         }
         self.io_channel.submit().unwrap_or_else(|e| {
             error!("failed to submit io channel: {e:?}");

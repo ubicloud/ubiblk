@@ -1082,6 +1082,17 @@ mod tests {
         assert_eq!(mem.read_obj::<u8>(addrs.status).unwrap(), 0xff);
         assert_eq!(device.metrics.read().unwrap().reads, 0);
 
+        // The waiting request is not parsed again until a slot is free.
+        mem.write_obj::<u32>(
+            virtio_bindings::virtio_blk::VIRTIO_BLK_T_FLUSH,
+            GuestAddress(0x1000),
+        )
+        .unwrap();
+        assert!(thread.process_queue(&mut vring_guard));
+        assert_eq!(vring_guard.get_queue().next_avail(), 0);
+        mem.write_obj::<u32>(VIRTIO_BLK_T_IN, GuestAddress(0x1000))
+            .unwrap();
+
         thread.put_request_slot(large);
         assert!(thread.process_queue(&mut vring_guard));
         assert_eq!(vring_guard.get_queue().next_avail(), 1);

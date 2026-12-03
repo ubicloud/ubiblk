@@ -51,6 +51,8 @@ pub struct UbiBlkBackendThread {
     mem: GuestMemoryAtomic<GuestMemoryMmap>,
     io_channel: Box<dyn IoChannel>,
     request_slots: Vec<RequestSlot>,
+    /// Length of the request left in the queue for lack of a free slot.
+    waiting_len: Option<u64>,
     device_id: String,
     sector_count: u64,
     logical_sector_size: usize,
@@ -115,6 +117,7 @@ impl UbiBlkBackendThread {
             mem,
             io_channel,
             request_slots,
+            waiting_len: None,
             device_id: config.device.device_id.clone(),
             sector_count,
             logical_sector_size,
@@ -305,7 +308,10 @@ impl UbiBlkBackendThread {
         if !matches!(request.request_type(), RequestType::In | RequestType::Out) {
             return false;
         }
-        let len = request.total_data_len();
+        self.must_wait_for_len(request.total_data_len())
+    }
+
+    fn must_wait_for_len(&self, len: u64) -> bool {
         let fits = |slot: &RequestSlot| slot.len as u64 >= len;
         self.request_slots.iter().any(fits)
             && !self
@@ -445,17 +451,24 @@ impl UbiBlkBackendThread {
 
     /// Handle available requests and complete I/O, returning whether the queue is busy.
     pub fn process_queue(&mut self, vring: &mut Vring<'_>) -> bool {
-        let mut busy = false;
+        self.waiting_len = self
+            .waiting_len
+            .take()
+            .filter(|&len| self.must_wait_for_len(len));
+        let mut busy = self.waiting_len.is_some();
 
-        while let Some(mut desc_chain) = vring
-            .get_queue_mut()
-            .pop_descriptor_chain(self.mem.memory())
-        {
+        while self.waiting_len.is_none() {
+            let Some(mut desc_chain) = vring
+                .get_queue_mut()
+                .pop_descriptor_chain(self.mem.memory())
+            else {
+                break;
+            };
             busy = true;
             match Request::parse(&mut desc_chain) {
                 Ok(request) if self.must_wait_for_slot(&request) => {
                     vring.get_queue_mut().go_to_previous_position();
-                    break;
+                    self.waiting_len = Some(request.total_data_len());
                 }
                 Ok(request) => match request.request_type() {
                     RequestType::In => self.process_read(&request, &desc_chain, vring),

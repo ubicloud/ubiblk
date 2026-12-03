@@ -28,7 +28,9 @@ pub struct TuningSection {
     pub seg_count_max: u32,
     /// Size of the per-queue vhost buffer for requests above
     /// seg_count_max * seg_size_max, which drivers that do not negotiate
-    /// seg_max and size_max, such as edk2, may send. Larger requests fail.
+    /// seg_max and size_max, such as edk2, may send. Not allocated if not
+    /// above seg_count_max * seg_size_max. Requests larger than
+    /// max(max_request_size, seg_count_max * seg_size_max) fail.
     #[serde(default = "default_max_request_size")]
     pub max_request_size: u32,
     /// Advertised physical block size in bytes.
@@ -138,13 +140,10 @@ impl TuningSection {
                 )
             }));
         }
-        let segs_size = self.seg_count_max as u64 * self.seg_size_max as u64;
-        if (self.max_request_size as u64) < segs_size
-            || self.max_request_size > MAX_REQUEST_SIZE_LIMIT
-        {
+        if self.max_request_size > MAX_REQUEST_SIZE_LIMIT {
             return Err(ubiblk_error!(InvalidParameter {
                 description: format!(
-                    "max_request_size {} is out of range (must be {segs_size}..={MAX_REQUEST_SIZE_LIMIT})",
+                    "max_request_size {} is out of range (must be at most {MAX_REQUEST_SIZE_LIMIT})",
                     self.max_request_size
                 )
             }));
@@ -313,11 +312,10 @@ mod tests {
     #[test]
     fn tuning_section_rejects_invalid_max_request_size() {
         let mut tuning = TuningSection {
-            max_request_size: 4 * 65536 - 1,
+            seg_count_max: 64,
+            seg_size_max: 1 << 20,
             ..Default::default()
         };
-        assert!(tuning.validate().is_err());
-        tuning.max_request_size = 4 * 65536;
         tuning.validate().unwrap();
         tuning.max_request_size = (1 << 30) + 1;
         assert!(tuning.validate().is_err());

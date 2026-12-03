@@ -739,6 +739,25 @@ mod tests {
     }
 
     #[test]
+    fn no_large_slot_when_max_request_size_within_segment_limits() {
+        let (gm, _mem) = setup_mem();
+        let mut config = default_config("img");
+        config.tuning.max_request_size = SECTOR_SIZE as u32;
+        let device = TestBlockDevice::new(SECTOR_SIZE as u64 * 8);
+        let thread = UbiBlkBackendThread::new(
+            gm,
+            device.create_channel().unwrap(),
+            device.sector_count(),
+            device.logical_sector_size(),
+            &config,
+            BUFFER_ALIGNMENT,
+            IoTracker::new(64),
+        )
+        .unwrap();
+        assert_eq!(thread.request_slots.len(), 2);
+    }
+
+    #[test]
     fn get_request_slot_uses_one_large_slot() {
         let (mut thread, mem) = create_thread();
         let desc = SplitDescriptor::new(0x1000, 16, VRING_DESC_F_WRITE as u16, 0);

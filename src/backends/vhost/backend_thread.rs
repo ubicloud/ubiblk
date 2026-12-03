@@ -83,8 +83,9 @@ impl UbiBlkBackendThread {
         // limits, and one for larger requests from drivers that do not
         // negotiate them, such as edk2.
         let buf_size = (config.tuning.seg_count_max * config.tuning.seg_size_max) as usize;
+        let max_request_size = config.tuning.max_request_size as usize;
         let buf_sizes = std::iter::repeat_n(buf_size, config.tuning.queue_size)
-            .chain(std::iter::once(config.tuning.max_request_size as usize));
+            .chain((max_request_size > buf_size).then_some(max_request_size));
         let request_slots: Vec<RequestSlot> = buf_sizes
             .map(|len| RequestSlot {
                 used: false,

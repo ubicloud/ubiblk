@@ -125,9 +125,10 @@ The vhost-user backend allocates its request buffers at startup: one of
 request from drivers that negotiate `seg_max` and `size_max`, such as Linux,
 and one of `max_request_size` bytes per queue for larger requests. UEFI
 firmware (edk2) does not negotiate those limits and sends single reads of
-several MiB while booting. A request that no free buffer can hold fails with
-an I/O error, so only one request above the segment limits is served at a
-time per queue, and none above `max_request_size`.
+several MiB while booting. Only one request above the segment limits is served
+at a time per queue: while it is in flight, the next such request and those
+behind it stay in the queue. Requests above `max_request_size` fail with an
+I/O error.
 
 ## `[encryption]`
 

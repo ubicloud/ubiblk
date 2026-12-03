@@ -11,7 +11,7 @@ mod tests {
     use virtio_queue::{
         desc::{split::Descriptor as SplitDescriptor, RawDescriptor},
         mock::MockSplitQueue,
-        Queue, QueueOwnedT,
+        Queue, QueueOwnedT, QueueT,
     };
     use vm_memory::{
         Address, Bytes, GuestAddress, GuestAddressSpace, GuestMemoryAtomic, GuestMemoryLoadGuard,
@@ -1028,7 +1028,7 @@ mod tests {
     }
 
     #[test]
-    fn process_queue_rejects_second_large_request_in_flight() {
+    fn process_queue_keeps_large_request_queued_until_slot_is_free() {
         let (mut thread, mem, device) = create_thread_with_device();
         let desc = SplitDescriptor::new(0x1000, 16, VRING_DESC_F_WRITE as u16, 0);
         let chain = build_chain(&mem, &[desc]);
@@ -1038,13 +1038,41 @@ mod tests {
             0,
             GuestAddress(0),
         );
-        thread
+        let large = thread
             .get_request_slot(2 * SECTOR_SIZE, &req, &chain)
             .unwrap();
 
-        let (status, _) = queue_read(&mut thread, &mem, 2 * SECTOR_SIZE);
-        assert_eq!(status, VIRTIO_BLK_S_IOERR as u8);
+        let queue = MockSplitQueue::new(&mem, 16);
+        let vring = setup_vring_with_queue(&mem, 16, &queue);
+        let addrs = setup_queue_request(
+            &mem,
+            &queue,
+            0x1000,
+            VIRTIO_BLK_T_IN,
+            0,
+            (2 * SECTOR_SIZE) as u32,
+            VRING_DESC_F_WRITE as u16,
+        );
+        mem.write_obj::<u8>(0xff, addrs.status).unwrap();
+        let pattern = vec![0x3c; 2 * SECTOR_SIZE];
+        device.write(0, &pattern, pattern.len());
+
+        let mut vring_guard = vring.get_mut();
+        assert!(thread.process_queue(&mut vring_guard));
+        assert_eq!(vring_guard.get_queue().next_avail(), 0);
+        assert_eq!(mem.read_obj::<u8>(addrs.status).unwrap(), 0xff);
         assert_eq!(device.metrics.read().unwrap().reads, 0);
+
+        thread.put_request_slot(large);
+        assert!(thread.process_queue(&mut vring_guard));
+        assert_eq!(vring_guard.get_queue().next_avail(), 1);
+        assert_eq!(
+            mem.read_obj::<u8>(addrs.status).unwrap(),
+            VIRTIO_BLK_S_OK as u8
+        );
+        let mut buf = vec![0u8; 2 * SECTOR_SIZE];
+        mem.read(&mut buf, addrs.data).unwrap();
+        assert_eq!(buf, pattern);
     }
 
     #[test]

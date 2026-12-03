@@ -21,7 +21,7 @@ use nix::{
 };
 use vhost_user_backend::{bitmap::BitmapMmapRegion, VringState};
 use virtio_bindings::virtio_blk::*;
-use virtio_queue::{DescriptorChain, QueueT};
+use virtio_queue::{DescriptorChain, QueueOwnedT, QueueT};
 use vm_memory::{Bytes, GuestAddress, GuestAddressSpace, GuestMemoryAtomic, GuestMemoryLoadGuard};
 use vmm_sys_util::event::{
     new_event_consumer_and_notifier, EventConsumer, EventFlag, EventNotifier,
@@ -298,6 +298,21 @@ impl UbiBlkBackendThread {
         id
     }
 
+    /// Whether a read or write fits only buffers that are in use, so it
+    /// should stay in the queue until one is free.
+    fn must_wait_for_slot(&self, request: &Request) -> bool {
+        if !matches!(request.request_type(), RequestType::In | RequestType::Out) {
+            return false;
+        }
+        let len = request.total_data_len();
+        let fits = |slot: &RequestSlot| slot.len as u64 >= len;
+        self.request_slots.iter().any(fits)
+            && !self
+                .request_slots
+                .iter()
+                .any(|slot| !slot.used && fits(slot))
+    }
+
     fn process_read(&mut self, request: &Request, desc_chain: &DescChain, vring: &mut Vring<'_>) {
         let Some(len) = self.validate_rw_request(request) else {
             self.complete_io(
@@ -435,7 +450,12 @@ impl UbiBlkBackendThread {
             .get_queue_mut()
             .pop_descriptor_chain(self.mem.memory())
         {
+            busy = true;
             match Request::parse(&mut desc_chain) {
+                Ok(request) if self.must_wait_for_slot(&request) => {
+                    vring.get_queue_mut().go_to_previous_position();
+                    break;
+                }
                 Ok(request) => match request.request_type() {
                     RequestType::In => self.process_read(&request, &desc_chain, vring),
                     RequestType::Out => self.process_write(&request, &desc_chain, vring),
@@ -458,7 +478,6 @@ impl UbiBlkBackendThread {
                     self.complete_bad_chain(vring, &desc_chain);
                 }
             }
-            busy = true;
         }
         self.io_channel.submit().unwrap_or_else(|e| {
             error!("failed to submit io channel: {e:?}");

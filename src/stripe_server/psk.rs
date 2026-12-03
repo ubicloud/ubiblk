@@ -181,7 +181,7 @@ mod tests {
         assert_eq!(handshake(&server, &server), (true, true));
 
         for identity in ["x", "server-identityx", "server-identitx"] {
-            let client = PskCredentials::new(identity.to_string(), vec![0xBB; 32]).unwrap();
+            let client = PskCredentials::new(identity.to_string(), vec![0xAA; 32]).unwrap();
             assert_eq!(handshake(&server, &client), (false, false), "{identity}");
         }
     }

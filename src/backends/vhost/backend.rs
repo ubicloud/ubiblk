@@ -1,4 +1,8 @@
-use std::{ops::Deref, sync::Mutex, time::Instant};
+use std::{
+    ops::Deref,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 use crate::{
     backends::common::io_tracking::IoTracker,
@@ -219,38 +223,36 @@ impl VhostUserBackend for UbiBlkBackend {
             0 => {
                 let mut vring = vrings[0].get_mut();
 
-                // Actively poll the queue until poll_queue_timeout_us has passed
-                // without seeing a new request.
-                let mut now = Instant::now();
-                loop {
-                    if thread.process_queue(&mut vring) {
-                        now = Instant::now();
-                    } else if now.elapsed().as_micros()
-                        > self.backend_config.tuning.poll_timeout_us as u128
-                    {
-                        break;
-                    }
-                }
+                let poll_timeout =
+                    Duration::from_micros(self.backend_config.tuning.poll_timeout_us);
 
-                if thread.event_idx {
-                    // vm-virtio's Queue implementation only checks avail_index
-                    // once, so to properly support EVENT_IDX we need to keep
-                    // calling process_queue() until it stops finding new
-                    // requests on the queue.
+                loop {
+                    // Actively poll the queue until poll_timeout_us has passed
+                    // without seeing a new request.
+                    let mut idle_since = Instant::now();
                     loop {
+                        if thread.process_queue(&mut vring) {
+                            idle_since = Instant::now();
+                        } else if idle_since.elapsed() > poll_timeout {
+                            break;
+                        }
+                    }
+
+                    if thread.event_idx {
                         vring
                             .get_queue_mut()
                             .enable_notification(self.mem.memory().deref())
                             .map_err(|e| {
                                 std::io::Error::other(format!("enable_notification failed: {e:?}"))
                             })?;
-                        if !thread.process_queue(&mut vring) {
-                            break;
-                        }
                     }
-                } else {
-                    // Without EVENT_IDX, a single call is enough.
-                    thread.process_queue(&mut vring);
+
+                    // The guest does not notify us of a request it queued
+                    // before notifications were back on, so look once more
+                    // and only sleep if the queue is still idle.
+                    if !thread.process_queue(&mut vring) {
+                        break;
+                    }
                 }
 
                 Ok(())

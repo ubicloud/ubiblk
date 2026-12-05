@@ -73,6 +73,7 @@ physical_block_size = 4096
 min_io_size = 4096
 opt_io_size = 4096
 poll_timeout_us = 1000
+dynamic_poll_timeout = false
 cpus = [0, 1, 2, 3]
 io_engine = "io_uring"
 write_through = false
@@ -87,10 +88,37 @@ write_through = false
 | `physical_block_size` | integer | 4096 | power of 2, 512–`min_io_size` | Advertised physical block size (bytes) |
 | `min_io_size` | integer | 4096 | power of 2, `physical_block_size`–16777216 | Advertised minimum efficient I/O size (bytes) |
 | `opt_io_size` | integer | 4096 | power of 2, `min_io_size`–2147483648 | Advertised optimal sustained I/O size (bytes) |
-| `poll_timeout_us` | integer | 1000 | 0–10000000 | Poll timeout in microseconds |
+| `poll_timeout_us` | integer | 1000 | 0–10000000 | How long a vhost queue thread keeps polling an idle queue before it sleeps (microseconds) |
+| `dynamic_poll_timeout` | boolean | false | — | Adapt the poll timeout to the load, with `poll_timeout_us` as its upper limit. See [Dynamic poll timeout](#dynamic-poll-timeout) |
 | `cpus` | list of integers | none | — | CPU pinning (length must match `num_queues`) |
 | `io_engine` | string | `"io_uring"` | `"io_uring"`, `"sync"` | I/O engine |
 | `write_through` | boolean | false | — | Enable write-through mode. Writes are durable when they complete, unless [crash-unsafe optimizations](#crash-unsafe-optimizations) are enabled |
+
+### Dynamic poll timeout
+
+A vhost queue thread that has run out of work keeps polling its queue for
+`poll_timeout_us` before it sleeps. A request that arrives while the thread is
+polling is served at once, and the guest does not have to notify the backend.
+A request that arrives later pays for the notification and for waking the
+thread, and the polling before it was wasted CPU time.
+
+With `dynamic_poll_timeout = true` each queue thread adjusts its own timeout
+whenever it is woken by a request:
+
+- If the request arrived within `poll_timeout_us` of the queue going idle,
+  polling longer would have caught it, so the timeout becomes twice that idle
+  time, up to `poll_timeout_us`.
+- Otherwise no allowed timeout would have caught it, so the timeout is halved.
+
+A queue with steady traffic is polled as with a fixed timeout. A queue that
+only sees an occasional request stops polling after a few of them.
+
+The dynamic timeout can be slower than the fixed one when requests arrive
+slightly later than `poll_timeout_us` after the previous one. Polling does not
+catch such a request either way, but a fixed timeout keeps the CPU from
+entering a deep idle state, which makes the wakeup faster. Raising
+`poll_timeout_us` covers these gaps, and costs little with a dynamic timeout
+because queues with longer gaps stop polling.
 
 The I/O topology settings apply to both the vhost-user and ublk backends.
 The 4 KiB defaults suit backing devices with 4 KiB physical sectors, including

@@ -34,6 +34,9 @@ pub struct TuningSection {
     pub opt_io_size: u32,
     #[serde(default = "default_poll_timeout_us")]
     pub poll_timeout_us: u64,
+    /// Adapt the poll timeout to the load, up to `poll_timeout_us`.
+    #[serde(default)]
+    pub dynamic_poll_timeout: bool,
     #[serde(default)]
     pub cpus: Option<Vec<usize>>,
     #[serde(default)]
@@ -53,6 +56,7 @@ impl Default for TuningSection {
             min_io_size: default_io_size(),
             opt_io_size: default_io_size(),
             poll_timeout_us: default_poll_timeout_us(),
+            dynamic_poll_timeout: false,
             cpus: None,
             io_engine: IoEngine::default(),
             write_through: false,

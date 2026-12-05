@@ -1,8 +1,4 @@
-use std::{
-    ops::Deref,
-    sync::Mutex,
-    time::{Duration, Instant},
-};
+use std::{ops::Deref, sync::Mutex, time::Instant};
 
 use crate::{
     backends::common::io_tracking::IoTracker,
@@ -223,17 +219,22 @@ impl VhostUserBackend for UbiBlkBackend {
             0 => {
                 let mut vring = vrings[0].get_mut();
 
-                let poll_timeout =
-                    Duration::from_micros(self.backend_config.tuning.poll_timeout_us);
+                // Being notified of a request means polling stopped too early.
+                let notified = Instant::now();
+                if thread.process_queue(&mut vring) {
+                    let idle = notified.duration_since(thread.idle_since);
+                    thread.poll_timeout.missed(idle);
+                    thread.idle_since = Instant::now();
+                }
 
                 loop {
-                    // Actively poll the queue until poll_timeout_us has passed
-                    // without seeing a new request.
-                    let mut idle_since = Instant::now();
+                    // Actively poll the queue until it has been idle for the
+                    // poll timeout.
+                    let poll_timeout = thread.poll_timeout.get();
                     loop {
                         if thread.process_queue(&mut vring) {
-                            idle_since = Instant::now();
-                        } else if idle_since.elapsed() > poll_timeout {
+                            thread.idle_since = Instant::now();
+                        } else if thread.idle_since.elapsed() > poll_timeout {
                             break;
                         }
                     }
@@ -253,6 +254,7 @@ impl VhostUserBackend for UbiBlkBackend {
                     if !thread.process_queue(&mut vring) {
                         break;
                     }
+                    thread.idle_since = Instant::now();
                 }
 
                 Ok(())
@@ -321,6 +323,7 @@ impl VhostUserBackend for UbiBlkBackend {
 #[cfg(test)]
 mod tests {
     use std::os::fd::AsRawFd;
+    use std::time::Duration;
 
     use super::*;
     use crate::backends::SECTOR_SIZE;
@@ -418,18 +421,38 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::Other);
     }
 
+    const QUEUE_SIZE: u16 = 8;
+
+    fn setup_vring(
+        mem: &GuestMemoryMmap,
+        queue: &MockSplitQueue<GuestMemoryMmap>,
+    ) -> VringRwLock<GuestMemoryAtomic<GuestMemoryMmap>> {
+        let vring = VringRwLock::new(GuestMemoryAtomic::new(mem.clone()), QUEUE_SIZE)
+            .expect("vring new failed");
+        vring.set_queue_size(QUEUE_SIZE);
+        vring
+            .set_queue_info(
+                queue.desc_table_addr().0,
+                queue.avail_addr().0,
+                queue.used_addr().0,
+            )
+            .expect("set_queue_info failed");
+        vring.set_queue_ready(true);
+        vring
+    }
+
     /// handle_event should process a valid queue request.
     #[test]
     fn handle_event_processes_get_id() {
         let (gm, mem) = setup_mem();
         let mut config = default_config("img".to_string());
-        config.tuning.queue_size = 8;
+        config.tuning.queue_size = QUEUE_SIZE as usize;
         config.device.device_id = "ubiblk-test".to_string();
         let block_device = Box::new(TestBlockDevice::new(SECTOR_SIZE as u64 * 8));
         let backend =
             UbiBlkBackend::new(&config, gm, block_device, BUFFER_ALIGNMENT, vec![]).unwrap();
 
-        let queue = MockSplitQueue::new(&mem, config.tuning.queue_size as u16);
+        let queue = MockSplitQueue::new(&mem, QUEUE_SIZE);
         let header_addr = GuestAddress(0x1000);
         let data_addr = GuestAddress(0x2000);
         let status_addr = GuestAddress(0x3000);
@@ -462,20 +485,7 @@ mod tests {
         ];
         queue.add_desc_chains(&descs, 0).unwrap();
 
-        let vring = VringRwLock::new(
-            GuestMemoryAtomic::new(mem.clone()),
-            config.tuning.queue_size as u16,
-        )
-        .expect("vring new failed");
-        vring.set_queue_size(config.tuning.queue_size as u16);
-        vring
-            .set_queue_info(
-                queue.desc_table_addr().0,
-                queue.avail_addr().0,
-                queue.used_addr().0,
-            )
-            .expect("set_queue_info failed");
-        vring.set_queue_ready(true);
+        let vring = setup_vring(&mem, &queue);
 
         backend
             .handle_event(0, EventSet::IN, &[vring], 0)
@@ -490,6 +500,53 @@ mod tests {
             &buf[..config.device.device_id.len()],
             config.device.device_id.as_bytes()
         );
+    }
+
+    fn dynamic_poll_backend(gm: GuestMemoryAtomic<GuestMemoryMmap>) -> UbiBlkBackend {
+        let mut config = default_config("img".to_string());
+        config.tuning.queue_size = QUEUE_SIZE as usize;
+        config.tuning.poll_timeout_us = 2000;
+        config.tuning.dynamic_poll_timeout = true;
+        let block_device = Box::new(TestBlockDevice::new(SECTOR_SIZE as u64 * 8));
+        let backend =
+            UbiBlkBackend::new(&config, gm, block_device, BUFFER_ALIGNMENT, vec![]).unwrap();
+        // Longer than poll_timeout_us, so polling could not have bridged it.
+        backend.threads[0].lock().unwrap().idle_since -= Duration::from_millis(10);
+        backend
+    }
+
+    fn poll_timeout(backend: &UbiBlkBackend) -> Duration {
+        backend.threads[0].lock().unwrap().poll_timeout.get()
+    }
+
+    /// A notification for a request that came after a long idle time should
+    /// shorten the dynamic poll timeout.
+    #[test]
+    fn handle_event_adapts_poll_timeout() {
+        let (gm, mem) = setup_mem();
+        let backend = dynamic_poll_backend(gm);
+        let queue = MockSplitQueue::new(&mem, QUEUE_SIZE);
+        // An unparsable request is enough to make the queue busy.
+        let descs = [RawDescriptor::from(SplitDescriptor::new(0x1000, 1, 0, 0))];
+        queue.add_desc_chains(&descs, 0).unwrap();
+        let vring = setup_vring(&mem, &queue);
+
+        backend.handle_event(0, EventSet::IN, &[vring], 0).unwrap();
+
+        assert_eq!(poll_timeout(&backend), Duration::from_micros(1000));
+    }
+
+    /// A notification that finds no request says nothing about polling.
+    #[test]
+    fn handle_event_without_request_keeps_poll_timeout() {
+        let (gm, mem) = setup_mem();
+        let backend = dynamic_poll_backend(gm);
+        let queue = MockSplitQueue::new(&mem, QUEUE_SIZE);
+        let vring = setup_vring(&mem, &queue);
+
+        backend.handle_event(0, EventSet::IN, &[vring], 0).unwrap();
+
+        assert_eq!(poll_timeout(&backend), Duration::from_micros(2000));
     }
 
     /// init_metadata should fail when metadata_path is missing.

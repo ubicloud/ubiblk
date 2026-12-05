@@ -1,8 +1,10 @@
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use std::{ops::Deref, sync::RwLockWriteGuard};
 
 use atomic_refcell::AtomicRefCell;
 
+use super::poll_timeout::PollTimeout;
 use super::request::*;
 #[cfg(test)]
 use crate::backends::common::io_tracking::IoKind;
@@ -57,6 +59,9 @@ pub struct UbiBlkBackendThread {
     pin_attempted: bool,
     ios_pending_signal: bool,
     io_tracker: IoTracker,
+    pub poll_timeout: PollTimeout,
+    /// When the queue last had work.
+    pub idle_since: Instant,
 }
 
 impl UbiBlkBackendThread {
@@ -115,6 +120,11 @@ impl UbiBlkBackendThread {
             pin_attempted: false,
             ios_pending_signal: false,
             io_tracker,
+            poll_timeout: PollTimeout::new(
+                Duration::from_micros(config.tuning.poll_timeout_us),
+                config.tuning.dynamic_poll_timeout,
+            ),
+            idle_since: Instant::now(),
         })
     }
 

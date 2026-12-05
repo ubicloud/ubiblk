@@ -329,6 +329,7 @@ mod tests {
             num_queues = 2
             cpus = [0, 1]
             poll_timeout_us = 5000
+            dynamic_poll_timeout = true
             physical_block_size = 512
             min_io_size = 4096
             opt_io_size = 131072
@@ -345,6 +346,7 @@ mod tests {
         assert_eq!(config.tuning.num_queues, 2);
         assert_eq!(config.tuning.cpus, Some(vec![0, 1]));
         assert_eq!(config.tuning.poll_timeout_us, 5000);
+        assert!(config.tuning.dynamic_poll_timeout);
         assert_eq!(config.tuning.physical_block_size, 512);
         assert_eq!(config.tuning.min_io_size, 4096);
         assert_eq!(config.tuning.opt_io_size, 131072);

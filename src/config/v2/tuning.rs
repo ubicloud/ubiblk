@@ -45,6 +45,9 @@ pub struct TuningSection {
     /// volumes.
     #[serde(default = "default_direct_io")]
     pub direct_io: bool,
+    /// Bytes reserved around data writes. Omission disables online preallocation.
+    #[serde(default)]
+    pub online_preallocation_granularity: Option<u64>,
 }
 
 impl Default for TuningSection {
@@ -62,12 +65,22 @@ impl Default for TuningSection {
             io_engine: IoEngine::default(),
             write_through: false,
             direct_io: default_direct_io(),
+            online_preallocation_granularity: None,
         }
     }
 }
 
 impl TuningSection {
     pub fn validate(&self) -> crate::Result<()> {
+        if let Some(size) = self.online_preallocation_granularity {
+            if size < SECTOR_SIZE as u64 || !size.is_power_of_two() || size > i64::MAX as u64 {
+                return Err(ubiblk_error!(InvalidParameter {
+                    description: "online_preallocation_granularity must be a power of two, \
+                        at least 512 bytes and representable as a file offset"
+                        .to_string(),
+                }));
+            }
+        }
         for (name, size) in [
             ("physical_block_size", self.physical_block_size),
             ("min_io_size", self.min_io_size),
@@ -188,6 +201,27 @@ mod tests {
     fn default_tuning_section_is_valid() {
         let tuning = TuningSection::default();
         assert!(tuning.validate().is_ok());
+    }
+
+    #[test]
+    fn online_preallocation_config() {
+        let omitted: TuningSection = toml::from_str("").unwrap();
+        assert_eq!(omitted.online_preallocation_granularity, None);
+        let enabled: TuningSection =
+            toml::from_str("online_preallocation_granularity = 2097152").unwrap();
+        assert_eq!(enabled.online_preallocation_granularity, Some(2 * 1024 * 1024));
+        enabled.validate().unwrap();
+        for size in [0, 256, 1536, 1u64 << 63] {
+            let tuning = TuningSection {
+                online_preallocation_granularity: Some(size),
+                ..Default::default()
+            };
+            assert!(tuning
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("online_preallocation_granularity"));
+        }
     }
 
     #[test]

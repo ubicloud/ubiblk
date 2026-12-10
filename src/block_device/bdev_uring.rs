@@ -130,11 +130,16 @@ impl IoChannel for UringIoChannel {
         if self.pending == 0 {
             return Ok(());
         }
-        self.submissions += self.pending;
-        self.pending = 0;
-        if let Err(e) = self.ring.submit() {
-            error!("Failed to submit IO request: {e}");
-            return Err(crate::ubiblk_error!(IoError { source: e }));
+        match self.ring.submit() {
+            Ok(submitted) => {
+                let submitted = submitted as u64;
+                self.submissions += submitted;
+                self.pending -= submitted;
+            }
+            Err(e) => {
+                error!("Failed to submit IO request: {e}");
+                return Err(crate::ubiblk_error!(IoError { source: e }));
+            }
         }
         Ok(())
     }

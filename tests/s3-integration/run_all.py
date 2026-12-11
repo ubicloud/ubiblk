@@ -17,7 +17,8 @@ You provide only the real store's endpoint, bucket, and keys:
 
 Optional: S3_INTEGRATION_TESTS_REGION (default "auto"), and R2PROXY_BIN if the
 r2proxy binary is not on PATH. The ubiblk binaries must already be built (e.g.
-cargo build --bin archive --bin export-archive --bin init-metadata); also needs
+cargo build --bin archive --bin export-archive --bin init-metadata
+--bin vhost-backend); also needs
 r2proxy (https://github.com/ubicloud/r2proxy), python3, and the aws CLI (cleanup).
 """
 
@@ -50,13 +51,14 @@ def check_binaries():
         os.environ.get("ARCHIVE_BIN", str(bin_dir / "archive")),
         os.environ.get("EXPORT_BIN", str(bin_dir / "export-archive")),
         str(bin_dir / "init-metadata"),
+        os.environ.get("VHOST_BACKEND_BIN", str(bin_dir / "vhost-backend")),
     ]
     missing = [path for path in required if not os.path.exists(path)]
     if missing:
         sys.exit(
             "missing binaries: " + ", ".join(missing) + "\n"
             "build them first: cargo build --bin archive --bin export-archive "
-            "--bin init-metadata"
+            "--bin init-metadata --bin vhost-backend"
         )
 
 

@@ -20,6 +20,8 @@ Binaries default to target/debug; override with ARCHIVE_BIN / EXPORT_BIN.
 import json
 import os
 import pathlib
+import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -34,9 +36,13 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 BIN_DIR = ROOT / "target" / "debug"
 ARCHIVE = os.environ.get("ARCHIVE_BIN", str(BIN_DIR / "archive"))
 EXPORT = os.environ.get("EXPORT_BIN", str(BIN_DIR / "export-archive"))
+INIT_METADATA = str(BIN_DIR / "init-metadata")
+VHOST_BACKEND = os.environ.get("VHOST_BACKEND_BIN", str(BIN_DIR / "vhost-backend"))
 
 DEVICE_MB = 4  # with 128K stripes -> 32 stripes (32 data objects)
 STRIPE_SIZE = "128K"
+STRIPE_SECTOR_COUNT_SHIFT = 8  # 128K stripes
+STRIPE_COUNT = DEVICE_MB * 1024 // 128
 ARCHIVE_KEK = "0123456789abcdef0123456789abcdef"
 
 
@@ -143,6 +149,14 @@ class Cases(Suite):
         self.ok(name)
         return True
 
+    # --- lazily fetched device (vhost-backend with an archive stripe source) ---
+
+    def lazy_device(self, prefix):
+        """Start a backend whose disk is fetched in the background from the
+        archive at ``prefix``. No guest connects to it: the background fetch
+        runs regardless, and is observed through the backend's RPC socket."""
+        return LazyDevice(self, prefix)
+
     # --- r2proxy fault injection (persistent rules) --------------------------
 
     def inject_rule(self, rule):
@@ -243,6 +257,25 @@ class Cases(Suite):
         else:
             self.ok("get_object_error_fails_export")
 
+    def case_lazy_fetch_catches_up(self):
+        # Baseline for the lazy fetch cases below: with no faults, a device
+        # fetches all of its archive in the background.
+        self.clear_rules()
+        name = "lazy_fetch_catches_up"
+        prefix = self.store_prefix("lazy")
+        ok, _ = self.archive(prefix)
+        if not ok:
+            self.notok(name, "archive failed")
+            return
+        with self.lazy_device(prefix) as dev:
+            stripes = dev.wait_for(lambda s: s["fetched"] == s["source"], timeout=60)
+            if stripes["source"] != STRIPE_COUNT:
+                self.notok(name, f"unexpected stripe counts: {stripes}")
+            elif dev.disk_bytes() != (self.work / "base.raw").read_bytes():
+                self.notok(name, "fetched bytes differ from source")
+            else:
+                self.ok(name)
+
     CASES = [
         case_roundtrip_plain,
         case_roundtrip_encrypted_zstd,
@@ -252,4 +285,105 @@ class Cases(Suite):
         case_access_denied_fails_fast,
         case_latency_round_trips,
         case_get_object_error_fails_export,
+        case_lazy_fetch_catches_up,
     ]
+
+
+class LazyDevice:
+    """A vhost-backend process with an archive stripe source and autofetch."""
+
+    def __init__(self, cases, prefix):
+        self.dir = cases.work / cases.uid("lazy")
+        self.dir.mkdir()
+        # Unix socket paths are limited to ~108 bytes; keep them out of the
+        # (possibly deep) work directory.
+        self.socket_dir = pathlib.Path(tempfile.mkdtemp(prefix="s3-it-"))
+        self.rpc_socket = self.socket_dir / "rpc.sock"
+        self.disk = self.dir / "disk.raw"
+        self.log = self.dir / "backend.log"
+        self.config = self.dir / "config.toml"
+        self.process = None
+
+        with open(self.disk, "wb") as f:
+            f.truncate(DEVICE_MB * 1024 * 1024)
+        self.config.write_text(toml_dump([
+            ("device", {
+                "data_path": str(self.disk),
+                "metadata_path": str(self.dir / "metadata"),
+                "vhost_socket": str(self.socket_dir / "vhost.sock"),
+                "rpc_socket": str(self.rpc_socket),
+            }),
+            ("tuning", {"io_engine": "io_uring"}),
+            ("stripe_source", {
+                "type": "archive",
+                "storage": "s3",
+                "bucket": cases.bucket,
+                "prefix": prefix,
+                "region": cases.region,
+                "endpoint": cases.endpoint,
+                "connections": 4,
+                "max_attempts": 1,
+                "autofetch": True,
+                "access_key_id.ref": "ak",
+                "secret_access_key.ref": "sk",
+                "archive_kek.ref": "kek",
+            }),
+            ("secrets.ak", {"source.env": "S3_INTEGRATION_TESTS_ACCESS_KEY_ID"}),
+            ("secrets.sk", {"source.env": "S3_INTEGRATION_TESTS_SECRET_ACCESS_KEY"}),
+            ("secrets.kek", {"source.inline": ARCHIVE_KEK}),
+            ("danger_zone", {
+                "enabled": True,
+                "allow_env_secrets": True,
+                "allow_inline_plaintext_secrets": True,
+                "allow_unencrypted_disk": True,
+            }),
+        ]))
+
+    def __enter__(self):
+        r(INIT_METADATA, "-f", str(self.config), "-s", str(STRIPE_SECTOR_COUNT_SHIFT))
+        with open(self.log, "w") as log:
+            self.process = subprocess.Popen(
+                [VHOST_BACKEND, "-f", str(self.config)], stdout=log, stderr=log
+            )
+        return self
+
+    def __exit__(self, *_):
+        self.process.terminate()
+        try:
+            self.process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
+        shutil.rmtree(self.socket_dir, ignore_errors=True)
+
+    def stripes(self):
+        """The stripe counts of the backend's ``status`` RPC."""
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.settimeout(5)
+            sock.connect(str(self.rpc_socket))
+            sock.sendall(b'{"command": "status"}\n')
+            line = sock.makefile().readline()
+        return json.loads(line)["status"]["stripes"]
+
+    def wait_for(self, condition, timeout):
+        """Poll the stripe counts until ``condition`` holds for them, and
+        return them. Raises if it doesn't within ``timeout`` seconds."""
+        deadline = time.monotonic() + timeout
+        stripes = None
+        while time.monotonic() < deadline:
+            if self.process.poll() is not None:
+                raise RuntimeError(f"backend exited:\n{self.log_text()}")
+            try:
+                stripes = self.stripes()
+            except OSError:
+                stripes = None  # the RPC socket is not up yet
+            if stripes is not None and condition(stripes):
+                return stripes
+            time.sleep(0.2)
+        raise RuntimeError(f"timed out after {timeout}s, last stripe counts: {stripes}")
+
+    def log_text(self):
+        return self.log.read_text()
+
+    def disk_bytes(self):
+        return self.disk.read_bytes()

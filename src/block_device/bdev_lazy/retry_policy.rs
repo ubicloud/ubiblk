@@ -15,7 +15,9 @@ pub(super) enum RetryDecision {
 /// Decides whether a stripe whose fetch failed is fetched again, and when.
 pub(super) struct RetryPolicy {
     max_retries: u32,
-    delay: Duration,
+    initial_delay: Duration,
+    backoff_multiplier: f64,
+    max_delay: Duration,
     retries: HashMap<usize, u32>,
     /// Stripes to retry, earliest first, so that looking for due retries
     /// costs the same however many stripes wait.
@@ -26,7 +28,9 @@ impl RetryPolicy {
     pub(super) fn new(config: &FetchRetryConfig) -> Self {
         RetryPolicy {
             max_retries: config.max_retries,
-            delay: Duration::from_millis(config.initial_delay_ms),
+            initial_delay: Duration::from_millis(config.initial_delay_ms),
+            backoff_multiplier: config.backoff_multiplier,
+            max_delay: Duration::from_millis(config.max_delay_ms),
             retries: HashMap::new(),
             scheduled: BinaryHeap::new(),
         }
@@ -46,15 +50,26 @@ impl RetryPolicy {
         let retries = self.retries.entry(stripe_id).or_insert(0);
         if *retries < self.max_retries {
             *retries += 1;
-            self.scheduled.push(Reverse((now + self.delay, stripe_id)));
-            RetryDecision::Retry {
-                attempt: *retries,
-                delay: self.delay,
-            }
+            let attempt = *retries;
+            let delay = self.delay(attempt);
+            self.scheduled.push(Reverse((now + delay, stripe_id)));
+            RetryDecision::Retry { attempt, delay }
         } else {
             self.retries.remove(&stripe_id);
             RetryDecision::GiveUp
         }
+    }
+
+    /// The delay before the given retry, counted from 1: the initial delay
+    /// multiplied once per earlier retry, up to the maximum.
+    fn delay(&self, attempt: u32) -> Duration {
+        if self.initial_delay.is_zero() {
+            return Duration::ZERO;
+        }
+        let exponent = i32::try_from(attempt - 1).unwrap_or(i32::MAX);
+        let delay = self.initial_delay.as_secs_f64() * self.backoff_multiplier.powi(exponent);
+        // The product is infinite for large exponents, which min() also caps.
+        Duration::from_secs_f64(delay.min(self.max_delay.as_secs_f64()))
     }
 
     pub(super) fn next_retry_due(&self) -> Option<Instant> {
@@ -79,6 +94,7 @@ mod tests {
         RetryPolicy::new(&FetchRetryConfig {
             max_retries,
             initial_delay_ms: 0,
+            ..Default::default()
         })
     }
 
@@ -177,6 +193,7 @@ mod tests {
         let mut policy = RetryPolicy::new(&FetchRetryConfig {
             max_retries: 3,
             initial_delay_ms: 200,
+            ..Default::default()
         });
         let now = Instant::now();
         let delay = Duration::from_millis(200);
@@ -190,5 +207,90 @@ mod tests {
         assert_eq!(policy.pop_due_retry(now + delay / 2), None);
         assert_eq!(policy.pop_due_retry(now + delay), Some(7));
         assert_eq!(policy.next_retry_due(), None);
+    }
+
+    fn delays(config: FetchRetryConfig) -> Vec<u64> {
+        let mut policy = RetryPolicy::new(&config);
+        let now = Instant::now();
+        let mut delays = Vec::new();
+        while let RetryDecision::Retry { delay, .. } = policy.fetch_failed(7, now) {
+            delays.push(delay.as_millis() as u64);
+        }
+        delays
+    }
+
+    #[test]
+    fn the_default_delays_double_from_200ms() {
+        assert_eq!(delays(FetchRetryConfig::default()), vec![200, 400, 800]);
+    }
+
+    #[test]
+    fn the_delay_grows_by_the_multiplier_up_to_the_maximum() {
+        let config = FetchRetryConfig {
+            max_retries: 6,
+            initial_delay_ms: 100,
+            backoff_multiplier: 3.0,
+            max_delay_ms: 2000,
+        };
+
+        assert_eq!(delays(config), vec![100, 300, 900, 2000, 2000, 2000]);
+    }
+
+    #[test]
+    fn a_multiplier_of_one_keeps_the_delay_constant() {
+        let config = FetchRetryConfig {
+            max_retries: 3,
+            initial_delay_ms: 50,
+            backoff_multiplier: 1.0,
+            max_delay_ms: 2000,
+        };
+
+        assert_eq!(delays(config), vec![50, 50, 50]);
+    }
+
+    #[test]
+    fn a_later_retry_is_scheduled_after_its_longer_delay() {
+        let mut policy = RetryPolicy::new(&FetchRetryConfig::default());
+        let now = Instant::now();
+
+        policy.fetch_failed(7, now);
+        assert_eq!(
+            policy.pop_due_retry(now + Duration::from_millis(200)),
+            Some(7)
+        );
+        policy.fetch_failed(7, now);
+        assert_eq!(
+            policy.next_retry_due(),
+            Some(now + Duration::from_millis(400))
+        );
+    }
+
+    #[test]
+    fn a_success_starts_the_delays_over() {
+        let mut policy = RetryPolicy::new(&FetchRetryConfig::default());
+        let now = Instant::now();
+
+        policy.fetch_failed(7, now);
+        policy.fetch_failed(7, now);
+        policy.fetch_succeeded(7);
+        assert_eq!(
+            policy.fetch_failed(7, now),
+            RetryDecision::Retry {
+                attempt: 1,
+                delay: Duration::from_millis(200)
+            }
+        );
+    }
+
+    #[test]
+    fn the_delay_stays_at_the_maximum_after_many_retries() {
+        let config = FetchRetryConfig {
+            max_retries: 16384,
+            initial_delay_ms: 60_000,
+            backoff_multiplier: 10.0,
+            max_delay_ms: 3_600_000,
+        };
+
+        assert_eq!(delays(config).last(), Some(&3_600_000));
     }
 }

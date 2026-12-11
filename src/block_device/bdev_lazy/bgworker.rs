@@ -8,6 +8,7 @@ use crate::{
     Result,
 };
 use log::error;
+use std::time::Duration;
 
 pub struct LazyTask {
     stripe_fetcher: StripeFetcher,
@@ -88,6 +89,11 @@ impl LazyTask {
     pub fn busy(&self) -> bool {
         self.stripe_fetcher.busy() || self.metadata_flusher.busy()
     }
+
+    /// How long a task that isn't busy may sleep before it has work again.
+    pub fn next_wakeup(&self) -> Option<Duration> {
+        self.stripe_fetcher.next_retry_delay()
+    }
 }
 
 #[cfg(test)]
@@ -104,6 +110,7 @@ mod tests {
 
     fn build_bg_worker_with_source(
         stripe_source: Box<dyn StripeSource>,
+        initial_delay_ms: u64,
     ) -> (
         BgWorker,
         std::sync::mpsc::Sender<BgWorkerRequest>,
@@ -127,7 +134,10 @@ mod tests {
             4096,
             false,
             false,
-            &FetchRetryConfig::default(),
+            &FetchRetryConfig {
+                initial_delay_ms,
+                ..Default::default()
+            },
             metadata_state.clone(),
         )
         .unwrap();
@@ -182,7 +192,7 @@ mod tests {
             stripe_source::FlakyStripeSource::new(Box::new(base_source), vec![(0, 4)]);
 
         let (mut bg_worker, sender, metadata_state) =
-            build_bg_worker_with_source(Box::new(flaky_source));
+            build_bg_worker_with_source(Box::new(flaky_source), 0);
         sender
             .send(BgWorkerRequest::Fetch {
                 stripe_id: 0,
@@ -199,6 +209,34 @@ mod tests {
     }
 
     #[test]
+    fn the_worker_wakes_up_to_retry_a_failed_fetch() {
+        let stripe_sector_count = 1u64 << 11;
+        let source_dev = TestBlockDevice::new(1024 * 1024);
+        let base_source =
+            stripe_source::BlockDeviceStripeSource::new(source_dev.clone(), stripe_sector_count)
+                .unwrap();
+        let flaky_source =
+            stripe_source::FlakyStripeSource::new(Box::new(base_source), vec![(0, 2)]);
+        let (mut bg_worker, sender, metadata_state) =
+            build_bg_worker_with_source(Box::new(flaky_source), 10);
+        sender
+            .send(BgWorkerRequest::Fetch {
+                stripe_id: 0,
+                whole_stripe_write: false,
+            })
+            .unwrap();
+
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            sender.send(BgWorkerRequest::Shutdown).unwrap();
+        });
+        bg_worker.run();
+        stopper.join().unwrap();
+
+        assert!(metadata_state.stripe_fetched(0));
+    }
+
+    #[test]
     fn a_start_autofetch_request_fetches_without_a_fetch_request() {
         let stripe_sector_count = 1u64 << 11;
         let source_dev = TestBlockDevice::new(1024 * 1024);
@@ -207,7 +245,7 @@ mod tests {
                 .unwrap(),
         );
 
-        let (mut bg_worker, sender, metadata_state) = build_bg_worker_with_source(stripe_source);
+        let (mut bg_worker, sender, metadata_state) = build_bg_worker_with_source(stripe_source, 0);
         assert_eq!(metadata_state.fetched_stripes(), 0);
 
         sender.send(BgWorkerRequest::StartAutofetch).unwrap();

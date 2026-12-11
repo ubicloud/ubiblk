@@ -12,6 +12,7 @@ pub enum IoEngine {
 }
 
 pub const MAX_FETCH_RETRIES: u32 = 16384;
+pub const MAX_FETCH_INITIAL_DELAY_MS: u64 = 60_000;
 
 /// How a stripe whose fetch from the stripe source failed is retried.
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -21,12 +22,16 @@ pub struct FetchRetryConfig {
     /// as failed.
     #[serde(default = "default_fetch_max_retries")]
     pub max_retries: u32,
+    /// How long to wait before a retry, in milliseconds.
+    #[serde(default = "default_fetch_initial_delay_ms")]
+    pub initial_delay_ms: u64,
 }
 
 impl Default for FetchRetryConfig {
     fn default() -> Self {
         Self {
             max_retries: default_fetch_max_retries(),
+            initial_delay_ms: default_fetch_initial_delay_ms(),
         }
     }
 }
@@ -38,6 +43,14 @@ impl FetchRetryConfig {
                 description: format!(
                     "fetch_retry.max_retries {} is out of range (must be 0..={MAX_FETCH_RETRIES})",
                     self.max_retries
+                ),
+            }));
+        }
+        if self.initial_delay_ms > MAX_FETCH_INITIAL_DELAY_MS {
+            return Err(ubiblk_error!(InvalidParameter {
+                description: format!(
+                    "fetch_retry.initial_delay_ms {} is out of range (must be 0..={MAX_FETCH_INITIAL_DELAY_MS})",
+                    self.initial_delay_ms
                 ),
             }));
         }
@@ -221,6 +234,10 @@ fn default_fetch_max_retries() -> u32 {
     3
 }
 
+fn default_fetch_initial_delay_ms() -> u64 {
+    200
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,6 +272,27 @@ mod tests {
 
         assert!(toml::from_str::<TuningSection>("[fetch_retry]\nmax_retries = -1").is_err());
         assert!(toml::from_str::<TuningSection>("[fetch_retry]\nretries = 1").is_err());
+    }
+
+    #[test]
+    fn fetch_retry_initial_delay_defaults_to_200ms_and_is_limited() {
+        let tuning: TuningSection = toml::from_str("[fetch_retry]").unwrap();
+        assert_eq!(tuning.fetch_retry.initial_delay_ms, 200);
+
+        for delay in [0, MAX_FETCH_INITIAL_DELAY_MS] {
+            let input = format!("[fetch_retry]\ninitial_delay_ms = {delay}");
+            let tuning: TuningSection = toml::from_str(&input).unwrap();
+            assert_eq!(tuning.fetch_retry.initial_delay_ms, delay);
+            tuning.validate().unwrap();
+        }
+
+        let input = format!(
+            "[fetch_retry]\ninitial_delay_ms = {}",
+            MAX_FETCH_INITIAL_DELAY_MS + 1
+        );
+        let tuning: TuningSection = toml::from_str(&input).unwrap();
+        let err = tuning.validate().unwrap_err().to_string();
+        assert!(err.contains("fetch_retry.initial_delay_ms"), "{err}");
     }
 
     #[test]

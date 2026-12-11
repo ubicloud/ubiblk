@@ -47,6 +47,8 @@ ARCHIVE_KEK = "0123456789abcdef0123456789abcdef"
 # What the S3 client's "streaming error" is caused by when r2proxy drops the
 # connection in the middle of a body.
 BODY_ERROR_CAUSE = "streaming error: error reading a body from connection"
+# Part of what the backend logs for a stripe that ran out of retries.
+GAVE_UP = "failed after"
 
 
 class Cases(Suite):
@@ -154,11 +156,12 @@ class Cases(Suite):
 
     # --- lazily fetched device (vhost-backend with an archive stripe source) ---
 
-    def lazy_device(self, prefix):
+    def lazy_device(self, prefix, fetch_retry=None):
         """Start a backend whose disk is fetched in the background from the
         archive at ``prefix``. No guest connects to it: the background fetch
-        runs regardless, and is observed through the backend's RPC socket."""
-        return LazyDevice(self, prefix)
+        runs regardless, and is observed through the backend's RPC socket.
+        ``fetch_retry`` is its ``[tuning.fetch_retry]`` section."""
+        return LazyDevice(self, prefix, fetch_retry)
 
     # --- r2proxy fault injection (persistent rules) --------------------------
 
@@ -290,6 +293,67 @@ class Cases(Suite):
             "max_failures_per_object": max_failures_per_object,
         })
 
+    def case_lazy_fetch_gives_up_after_max_retries(self):
+        # Every download keeps breaking. The backend retries each stripe 3
+        # times, with a growing delay, then gives up on it.
+        self.clear_rules()
+        name = "lazy_fetch_gives_up_after_max_retries"
+        prefix = self.store_prefix("lazy-give-up")
+        ok, _ = self.archive(prefix)
+        if not ok:
+            self.notok(name, "archive failed")
+            return
+        self.truncate_stripe_bodies(prefix)
+        with self.lazy_device(prefix) as dev:
+            try:
+                stripes = dev.wait_for(
+                    lambda _: dev.log_text().count(GAVE_UP) == STRIPE_COUNT, timeout=120)
+            finally:
+                self.clear_rules()
+            log = dev.log_text()
+            if stripes["fetched"] != 0 or stripes["source"] != STRIPE_COUNT:
+                self.notok(name, f"unexpected stripe counts: {stripes}")
+            elif not all(f"in {delay}, attempt {attempt}" in log
+                         for attempt, delay in enumerate(("200ms", "400ms", "800ms"), 1)):
+                self.notok(name, "the retries didn't wait 200, 400 and 800 ms")
+            elif "attempt 4" in log:
+                self.notok(name, "a stripe was retried more than 3 times")
+            else:
+                self.ok(name)
+
+    def case_lazy_fetch_honors_retry_settings(self):
+        # Every stripe's download breaks 5 times, more than the default of 3
+        # retries survives. A backend configured for 6 retries catches up.
+        self.clear_rules()
+        name = "lazy_fetch_honors_retry_settings"
+        prefix = self.store_prefix("lazy-settings")
+        ok, _ = self.archive(prefix)
+        if not ok:
+            self.notok(name, "archive failed")
+            return
+        self.truncate_stripe_bodies(prefix, max_failures_per_object=5)
+        fetch_retry = {
+            "max_retries": 6,
+            "initial_delay_ms": 20,
+            "backoff_multiplier": 2,
+            "max_delay_ms": 50,
+        }
+        with self.lazy_device(prefix, fetch_retry) as dev:
+            try:
+                dev.wait_for(lambda s: s["fetched"] == s["source"], timeout=120)
+            finally:
+                self.clear_rules()
+            log = dev.log_text()
+            if dev.disk_bytes() != (self.work / "base.raw").read_bytes():
+                self.notok(name, "fetched bytes differ from source")
+            elif GAVE_UP in log:
+                self.notok(name, "a stripe was given up on")
+            elif not all(f"in {delay}, attempt {attempt}" in log
+                         for attempt, delay in enumerate(("20ms", "40ms", "50ms", "50ms", "50ms"), 1)):
+                self.notok(name, "the retries didn't wait 20, 40, 50, 50 and 50 ms")
+            else:
+                self.ok(name)
+
     def case_lazy_fetch_retries_broken_downloads(self):
         # Every stripe's download breaks twice. The backend retries each one
         # after a delay and still catches up, and logs why a download failed.
@@ -302,7 +366,7 @@ class Cases(Suite):
             return
         self.truncate_stripe_bodies(prefix, max_failures_per_object=2)
         with self.lazy_device(prefix) as dev:
-            dev.wait_for(lambda s: s["fetched"] == s["source"], timeout=60)
+            stripes = dev.wait_for(lambda s: s["fetched"] == s["source"], timeout=60)
             log = dev.log_text()
             self.clear_rules()
             if dev.disk_bytes() != (self.work / "base.raw").read_bytes():
@@ -325,13 +389,15 @@ class Cases(Suite):
         case_get_object_error_fails_export,
         case_lazy_fetch_catches_up,
         case_lazy_fetch_retries_broken_downloads,
+        case_lazy_fetch_gives_up_after_max_retries,
+        case_lazy_fetch_honors_retry_settings,
     ]
 
 
 class LazyDevice:
     """A vhost-backend process with an archive stripe source and autofetch."""
 
-    def __init__(self, cases, prefix):
+    def __init__(self, cases, prefix, fetch_retry=None):
         self.dir = cases.work / cases.uid("lazy")
         self.dir.mkdir()
         # Unix socket paths are limited to ~108 bytes; keep them out of the
@@ -353,6 +419,7 @@ class LazyDevice:
                 "rpc_socket": str(self.rpc_socket),
             }),
             ("tuning", {"io_engine": "io_uring"}),
+            ("tuning.fetch_retry", fetch_retry or {}),
             ("stripe_source", {
                 "type": "archive",
                 "storage": "s3",

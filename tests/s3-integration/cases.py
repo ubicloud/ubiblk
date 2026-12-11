@@ -17,9 +17,11 @@ Binaries default to target/debug; override with ARCHIVE_BIN / EXPORT_BIN.
 ``Cases().run()`` returns a non-zero exit code if any case fails.
 """
 
+import datetime
 import json
 import os
 import pathlib
+import re
 import shutil
 import socket
 import subprocess
@@ -325,9 +327,8 @@ class Cases(Suite):
                 self.notok(name, f"expected 4 GETs of each of {STRIPE_COUNT} stripes, got {gets}")
             elif gave_up != [1] * STRIPE_COUNT:
                 self.notok(name, f"expected each stripe to be given up on once, got {gave_up}")
-            elif not all(f"in {delay}, attempt {attempt}" in log
-                         for attempt, delay in enumerate(("200ms", "400ms", "800ms"), 1)):
-                self.notok(name, "the retries didn't wait 200, 400 and 800 ms")
+            elif early := downloads.early_retries([0.2, 0.4, 0.8]):
+                self.notok(name, f"retries came before their delay of 200, 400 and 800 ms: {early}")
             else:
                 self.ok(name)
 
@@ -348,19 +349,27 @@ class Cases(Suite):
             "backoff_multiplier": 2,
             "max_delay_ms": 50,
         }
+        downloads = StripeDownloads(self, prefix)
+
+        def caught_up(stripes):
+            downloads.collect()
+            return stripes["fetched"] == stripes["source"]
+
         with self.lazy_device(prefix, fetch_retry) as dev:
             try:
-                dev.wait_for(lambda s: s["fetched"] == s["source"], timeout=120)
+                dev.wait_for(caught_up, timeout=120)
             finally:
                 self.clear_rules()
-            log = dev.log_text()
+            downloads.collect()
+            gets = downloads.counts()
             if dev.disk_bytes() != (self.work / "base.raw").read_bytes():
                 self.notok(name, "fetched bytes differ from source")
-            elif GAVE_UP in log:
+            elif GAVE_UP in dev.log_text():
                 self.notok(name, "a stripe was given up on")
-            elif not all(f"in {delay}, attempt {attempt}" in log
-                         for attempt, delay in enumerate(("20ms", "40ms", "50ms", "50ms", "50ms"), 1)):
-                self.notok(name, "the retries didn't wait 20, 40, 50, 50 and 50 ms")
+            elif gets != [6] * STRIPE_COUNT:
+                self.notok(name, f"expected 6 GETs of each of {STRIPE_COUNT} stripes, got {gets}")
+            elif early := downloads.early_retries([0.02, 0.04, 0.05, 0.05, 0.05]):
+                self.notok(name, f"retries came before their delay of 20, 40, 50, 50 and 50 ms: {early}")
             else:
                 self.ok(name)
 
@@ -410,7 +419,7 @@ class StripeDownloads:
     def __init__(self, cases, prefix):
         self.cases = cases
         self.key_prefix = f"{prefix}/data/"
-        self.seen = {}  # object key -> {request time}
+        self.seen = {}  # object key -> {when r2proxy received a request}
 
     def collect(self):
         """Remember the GETs r2proxy lists now. It only lists its latest 200
@@ -418,11 +427,34 @@ class StripeDownloads:
         recent = http("GET", f"{self.cases.admin}/api/recent", token=self.cases.token)
         for request in json.loads(recent):
             if request["op"] == "GetObject" and request["key"].startswith(self.key_prefix):
-                self.seen.setdefault(request["key"], set()).add(request["time"])
+                self.seen.setdefault(request["key"], set()).add(parse_time(request["time"]))
 
     def counts(self):
         """How many times each stripe object was requested, in no order."""
         return [len(times) for times in self.seen.values()]
+
+    def early_retries(self, delays):
+        """The retries that r2proxy received sooner after the request before
+        them than ``delays`` allows, as ``(retry number, seconds waited)``.
+        ``delays`` are the seconds the backend must wait before each retry."""
+        early = []
+        for times in self.seen.values():
+            times = sorted(times)
+            for retry, (before, after, delay) in enumerate(zip(times, times[1:], delays), 1):
+                waited = (after - before).total_seconds()
+                if waited < delay:
+                    early.append((retry, waited))
+        return early
+
+
+def parse_time(text):
+    """Parse a timestamp as Go's JSON encoder writes it. Its fraction can have
+    up to 9 digits, more than ``fromisoformat`` takes on older Pythons."""
+    match = re.fullmatch(r"(.*?)(\.\d+)?(Z|[+-]\d\d:\d\d)", text)
+    date, fraction, zone = match.groups()
+    fraction = (fraction or ".0")[:7]
+    zone = "+00:00" if zone == "Z" else zone
+    return datetime.datetime.fromisoformat(f"{date}{fraction.ljust(7, '0')}{zone}")
 
 
 class LazyDevice:

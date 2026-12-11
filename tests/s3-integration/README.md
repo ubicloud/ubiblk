@@ -30,7 +30,8 @@ it forwards to (and re-signs for) the real store.
 
 The lazy fetch cases start a `vhost-backend` with no guest attached. The
 background fetch doesn't need one, and its progress is read from the `status`
-RPC.
+RPC. How often and when each stripe object was requested is read from
+r2proxy's list of recent requests.
 
 ## Files
 

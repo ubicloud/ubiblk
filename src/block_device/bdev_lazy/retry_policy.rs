@@ -1,4 +1,8 @@
-use std::collections::HashMap;
+use std::{
+    cmp::Reverse,
+    collections::{BinaryHeap, HashMap},
+    time::Instant,
+};
 
 use crate::config::v2::tuning::FetchRetryConfig;
 
@@ -8,10 +12,13 @@ pub(super) enum RetryDecision {
     GiveUp,
 }
 
-/// Decides whether a stripe whose fetch failed is fetched again.
+/// Decides whether a stripe whose fetch failed is fetched again, and when.
 pub(super) struct RetryPolicy {
     max_retries: u32,
     retries: HashMap<usize, u32>,
+    /// Stripes to retry, earliest first, so that looking for due retries
+    /// costs the same however many stripes wait.
+    scheduled: BinaryHeap<Reverse<(Instant, usize)>>,
 }
 
 impl RetryPolicy {
@@ -19,6 +26,7 @@ impl RetryPolicy {
         RetryPolicy {
             max_retries: config.max_retries,
             retries: HashMap::new(),
+            scheduled: BinaryHeap::new(),
         }
     }
 
@@ -30,21 +38,34 @@ impl RetryPolicy {
         self.retries.remove(&stripe_id);
     }
 
-    pub(super) fn fetch_failed(&mut self, stripe_id: usize) -> RetryDecision {
+    /// A stripe that is to be retried is scheduled, and `pop_due_retry`
+    /// returns it once its time has come.
+    pub(super) fn fetch_failed(&mut self, stripe_id: usize, now: Instant) -> RetryDecision {
         let retries = self.retries.entry(stripe_id).or_insert(0);
         if *retries < self.max_retries {
             *retries += 1;
+            self.scheduled.push(Reverse((now, stripe_id)));
             RetryDecision::Retry { attempt: *retries }
         } else {
             self.retries.remove(&stripe_id);
             RetryDecision::GiveUp
         }
     }
+
+    pub(super) fn pop_due_retry(&mut self, now: Instant) -> Option<usize> {
+        let Reverse((due, stripe_id)) = *self.scheduled.peek()?;
+        if due > now {
+            return None;
+        }
+        self.scheduled.pop();
+        Some(stripe_id)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn policy(max_retries: u32) -> RetryPolicy {
         RetryPolicy::new(&FetchRetryConfig { max_retries })
@@ -53,45 +74,104 @@ mod tests {
     #[test]
     fn retries_until_the_limit_then_gives_up() {
         let mut policy = policy(3);
+        let now = Instant::now();
 
         for attempt in 1..=3 {
-            assert_eq!(policy.fetch_failed(7), RetryDecision::Retry { attempt });
+            assert_eq!(
+                policy.fetch_failed(7, now),
+                RetryDecision::Retry { attempt }
+            );
         }
-        assert_eq!(policy.fetch_failed(7), RetryDecision::GiveUp);
+        assert_eq!(policy.fetch_failed(7, now), RetryDecision::GiveUp);
     }
 
     #[test]
     fn giving_up_resets_the_count() {
         let mut policy = policy(1);
+        let now = Instant::now();
 
-        assert_eq!(policy.fetch_failed(7), RetryDecision::Retry { attempt: 1 });
-        assert_eq!(policy.fetch_failed(7), RetryDecision::GiveUp);
-        assert_eq!(policy.fetch_failed(7), RetryDecision::Retry { attempt: 1 });
+        assert_eq!(
+            policy.fetch_failed(7, now),
+            RetryDecision::Retry { attempt: 1 }
+        );
+        assert_eq!(policy.fetch_failed(7, now), RetryDecision::GiveUp);
+        assert_eq!(
+            policy.fetch_failed(7, now),
+            RetryDecision::Retry { attempt: 1 }
+        );
     }
 
     #[test]
     fn success_resets_the_count() {
         let mut policy = policy(3);
+        let now = Instant::now();
 
-        assert_eq!(policy.fetch_failed(7), RetryDecision::Retry { attempt: 1 });
+        assert_eq!(
+            policy.fetch_failed(7, now),
+            RetryDecision::Retry { attempt: 1 }
+        );
         policy.fetch_succeeded(7);
-        assert_eq!(policy.fetch_failed(7), RetryDecision::Retry { attempt: 1 });
+        assert_eq!(
+            policy.fetch_failed(7, now),
+            RetryDecision::Retry { attempt: 1 }
+        );
     }
 
     #[test]
     fn stripes_are_counted_separately() {
         let mut policy = policy(1);
+        let now = Instant::now();
 
-        assert_eq!(policy.fetch_failed(1), RetryDecision::Retry { attempt: 1 });
-        assert_eq!(policy.fetch_failed(2), RetryDecision::Retry { attempt: 1 });
-        assert_eq!(policy.fetch_failed(1), RetryDecision::GiveUp);
-        assert_eq!(policy.fetch_failed(2), RetryDecision::GiveUp);
+        assert_eq!(
+            policy.fetch_failed(1, now),
+            RetryDecision::Retry { attempt: 1 }
+        );
+        assert_eq!(
+            policy.fetch_failed(2, now),
+            RetryDecision::Retry { attempt: 1 }
+        );
+        assert_eq!(policy.fetch_failed(1, now), RetryDecision::GiveUp);
+        assert_eq!(policy.fetch_failed(2, now), RetryDecision::GiveUp);
     }
 
     #[test]
     fn zero_retries_gives_up_at_once() {
         let mut policy = policy(0);
+        let now = Instant::now();
 
-        assert_eq!(policy.fetch_failed(7), RetryDecision::GiveUp);
+        assert_eq!(policy.fetch_failed(7, now), RetryDecision::GiveUp);
+    }
+
+    #[test]
+    fn a_retry_is_due_at_once() {
+        let mut policy = policy(3);
+        let now = Instant::now();
+
+        assert_eq!(policy.pop_due_retry(now), None);
+        policy.fetch_failed(7, now);
+        assert_eq!(policy.pop_due_retry(now), Some(7));
+        assert_eq!(policy.pop_due_retry(now), None);
+    }
+
+    #[test]
+    fn a_stripe_given_up_on_is_not_scheduled() {
+        let mut policy = policy(0);
+        let now = Instant::now();
+
+        policy.fetch_failed(7, now);
+        assert_eq!(policy.pop_due_retry(now), None);
+    }
+
+    #[test]
+    fn retries_come_out_earliest_first_and_only_when_due() {
+        let mut policy = policy(3);
+        let now = Instant::now();
+        let later = now + Duration::from_secs(1);
+
+        policy.fetch_failed(1, later);
+        policy.fetch_failed(2, now);
+        assert_eq!(policy.pop_due_retry(now), Some(2));
+        assert_eq!(policy.pop_due_retry(now), None);
+        assert_eq!(policy.pop_due_retry(later), Some(1));
     }
 }

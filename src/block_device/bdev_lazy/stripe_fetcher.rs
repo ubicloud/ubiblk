@@ -1,4 +1,7 @@
-use std::collections::{hash_map::Entry, HashMap, VecDeque};
+use std::{
+    collections::{hash_map::Entry, HashMap, VecDeque},
+    time::Instant,
+};
 
 use log::{debug, error, info, warn};
 
@@ -149,6 +152,13 @@ impl StripeFetcher {
         self.update_autofetch();
         self.start_fetches();
         self.poll_fetches();
+    }
+
+    fn queue_due_retries(&mut self, now: Instant) {
+        while let Some(stripe_id) = self.retry_policy.pop_due_retry(now) {
+            self.fetch_queue.push_back(stripe_id);
+            self.stripe_states.insert(stripe_id, FetchState::Queued);
+        }
     }
 
     pub fn disconnect_from_source_if_all_fetched(&mut self) {
@@ -321,11 +331,13 @@ impl StripeFetcher {
             return;
         }
 
-        match self.retry_policy.fetch_failed(stripe_id) {
+        let now = Instant::now();
+        match self.retry_policy.fetch_failed(stripe_id, now) {
             RetryDecision::Retry { attempt } => {
                 warn!("Retrying stripe {stripe_id}, attempt {attempt}");
-                self.fetch_queue.push_back(stripe_id);
-                self.stripe_states.insert(stripe_id, FetchState::Queued);
+                // Retries are due at once, so this one is queued right here.
+                // A stripe left in the policy wouldn't make the fetcher busy.
+                self.queue_due_retries(now);
             }
             RetryDecision::GiveUp => {
                 let max_retries = self.retry_policy.max_retries();

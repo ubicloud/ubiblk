@@ -5,6 +5,7 @@ use super::{
 
 use crate::{block_device::BlockDevice, stripe_source::StripeSource, Result};
 use log::error;
+use std::time::Duration;
 
 pub struct LazyTask {
     stripe_fetcher: StripeFetcher,
@@ -82,6 +83,16 @@ impl LazyTask {
     pub fn busy(&self) -> bool {
         self.stripe_fetcher.busy() || self.metadata_flusher.busy()
     }
+
+    /// How long a task that isn't busy may sleep before it has work again.
+    pub fn next_wakeup(&self) -> Option<Duration> {
+        self.stripe_fetcher.next_retry_delay()
+    }
+
+    #[cfg(test)]
+    pub fn set_retry_base_delay(&mut self, delay: Duration) {
+        self.stripe_fetcher.set_retry_base_delay(delay);
+    }
 }
 
 #[cfg(test)]
@@ -125,6 +136,8 @@ mod tests {
         )
         .unwrap();
 
+        let mut lazy = lazy;
+        lazy.set_retry_base_delay(Duration::ZERO);
         let mut worker = BgWorker::new(rx);
         worker.set_lazy_task(lazy);
 
@@ -171,7 +184,7 @@ mod tests {
             stripe_source::BlockDeviceStripeSource::new(source_dev.clone(), stripe_sector_count)
                 .unwrap();
         let flaky_source =
-            stripe_source::FlakyStripeSource::new(Box::new(base_source), vec![(0, 4)]);
+            stripe_source::FlakyStripeSource::new(Box::new(base_source), vec![(0, 11)]);
 
         let (mut bg_worker, sender, metadata_state) =
             build_bg_worker_with_source(Box::new(flaky_source));
@@ -188,6 +201,38 @@ mod tests {
         }
 
         assert!(metadata_state.is_stripe_failed(0));
+    }
+
+    #[test]
+    fn the_worker_wakes_up_to_retry_a_failed_fetch() {
+        let stripe_sector_count = 1u64 << 11;
+        let source_dev = TestBlockDevice::new(1024 * 1024);
+        let base_source =
+            stripe_source::BlockDeviceStripeSource::new(source_dev.clone(), stripe_sector_count)
+                .unwrap();
+        let flaky_source =
+            stripe_source::FlakyStripeSource::new(Box::new(base_source), vec![(0, 1)]);
+        let (mut bg_worker, sender, metadata_state) =
+            build_bg_worker_with_source(Box::new(flaky_source));
+        bg_worker
+            .lazy()
+            .unwrap()
+            .set_retry_base_delay(Duration::from_millis(10));
+        sender
+            .send(BgWorkerRequest::Fetch {
+                stripe_id: 0,
+                whole_stripe_write: false,
+            })
+            .unwrap();
+
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            sender.send(BgWorkerRequest::Shutdown).unwrap();
+        });
+        bg_worker.run();
+        stopper.join().unwrap();
+
+        assert!(metadata_state.stripe_fetched(0));
     }
 
     #[test]

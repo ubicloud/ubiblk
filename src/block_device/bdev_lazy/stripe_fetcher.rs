@@ -1,4 +1,7 @@
-use std::collections::{hash_map::Entry, HashMap, VecDeque};
+use std::{
+    collections::{hash_map::Entry, HashMap, VecDeque},
+    time::{Duration, Instant},
+};
 
 use log::{debug, error, info, warn};
 
@@ -13,11 +16,16 @@ use crate::{
 };
 
 const MAX_CONCURRENT_FETCHES: usize = 16;
-const MAX_FETCH_RETRIES: u8 = 3;
+const MAX_FETCH_RETRIES: u8 = 10;
+/// The delay before the first retry. It doubles with each retry, up to
+/// `MAX_RETRY_DELAY`, so the retries of a stripe span about three minutes.
+const RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FetchState {
     Queued,
+    WaitingRetry,
     Fetching,
     Flushing,
     Fetched,
@@ -35,6 +43,8 @@ pub struct StripeFetcher {
     shared_metadata_state: SharedMetadataState,
     stripe_states: HashMap<usize, FetchState>,
     stripe_fetch_retries: HashMap<usize, u8>,
+    waiting_retries: Vec<(Instant, usize)>,
+    retry_base_delay: Duration,
     allocated_buffers: HashMap<usize, SharedBuffer>,
     finished_fetches: Vec<(usize, bool)>,
     autofetch: bool,
@@ -95,6 +105,8 @@ impl StripeFetcher {
             shared_metadata_state,
             stripe_states: HashMap::new(),
             stripe_fetch_retries: HashMap::new(),
+            waiting_retries: Vec::new(),
+            retry_base_delay: RETRY_BASE_DELAY,
             allocated_buffers: HashMap::new(),
             finished_fetches: Vec::new(),
             autofetch,
@@ -143,9 +155,51 @@ impl StripeFetcher {
     }
 
     pub fn update(&mut self) {
+        self.update_at(Instant::now());
+    }
+
+    fn update_at(&mut self, now: Instant) {
+        self.queue_due_retries(now);
         self.update_autofetch();
-        self.start_fetches();
-        self.poll_fetches();
+        self.start_fetches(now);
+        self.poll_fetches(now);
+    }
+
+    /// How long until a stripe waiting to be retried is due. Such stripes
+    /// don't make the fetcher busy, so its owner can sleep until then.
+    pub fn next_retry_delay(&self) -> Option<Duration> {
+        let due = self.waiting_retries.iter().map(|(due, _)| *due).min()?;
+        Some(due.saturating_duration_since(Instant::now()))
+    }
+
+    #[cfg(test)]
+    pub fn set_retry_base_delay(&mut self, delay: Duration) {
+        self.retry_base_delay = delay;
+    }
+
+    fn queue_due_retries(&mut self, now: Instant) {
+        let mut i = 0;
+        while i < self.waiting_retries.len() {
+            let (due, stripe_id) = self.waiting_retries[i];
+            if due <= now {
+                self.waiting_retries.swap_remove(i);
+                self.fetch_queue.push_back(stripe_id);
+                self.stripe_states.insert(stripe_id, FetchState::Queued);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Half of the delay is random, so that stripes that failed together
+    /// aren't retried together.
+    fn retry_delay(&self, retry: u8) -> Duration {
+        let delay = self
+            .retry_base_delay
+            .saturating_mul(1u32 << (retry - 1).min(16))
+            .min(MAX_RETRY_DELAY);
+        let half = delay / 2;
+        half + half.mul_f64(fastrand::f64())
     }
 
     pub fn disconnect_from_source_if_all_fetched(&mut self) {
@@ -196,7 +250,7 @@ impl StripeFetcher {
         }
     }
 
-    fn start_fetches(&mut self) {
+    fn start_fetches(&mut self, now: Instant) {
         while !self.fetch_queue.is_empty() && self.buffer_pool.has_available() {
             let stripe_id = self.fetch_queue.pop_front().unwrap();
             if self.shared_metadata_state.stripe_fetch_state(stripe_id) == super::metadata::Failed {
@@ -208,7 +262,7 @@ impl StripeFetcher {
             self.allocated_buffers.insert(stripe_id, buf.clone());
             if let Err(e) = self.stripe_source.request(stripe_id, buf.clone()) {
                 error!("Failed to request stripe {stripe_id} from source: {e:?}");
-                self.fetch_completed(stripe_id, false);
+                self.fetch_completed(stripe_id, false, now);
                 continue;
             }
 
@@ -216,7 +270,7 @@ impl StripeFetcher {
         }
     }
 
-    fn poll_fetches(&mut self) {
+    fn poll_fetches(&mut self, now: Instant) {
         // Overall fetching logic (assuming things go well):
         // 1. Read from the source channel.
         // 2. Write to the target channel.
@@ -235,7 +289,7 @@ impl StripeFetcher {
             };
 
             if !success || !self.start_write(buf, stripe_id) {
-                self.fetch_completed(stripe_id, false);
+                self.fetch_completed(stripe_id, false, now);
             }
         }
 
@@ -243,25 +297,25 @@ impl StripeFetcher {
         // ones that were successfully written to the target.
         for (stripe_id, success) in self.fetch_target_channel.poll() {
             if !success {
-                self.fetch_completed(stripe_id, false);
+                self.fetch_completed(stripe_id, false, now);
                 continue;
             }
 
             match self.stripe_states.get(&stripe_id) {
                 Some(FetchState::Fetching) if !self.flush_fetches => {
-                    self.fetch_completed(stripe_id, true);
+                    self.fetch_completed(stripe_id, true, now);
                 }
                 Some(FetchState::Fetching) => {
                     debug!("Stripe {stripe_id} write completed, flushing...");
                     if self.start_flush(stripe_id) {
                         self.stripe_states.insert(stripe_id, FetchState::Flushing);
                     } else {
-                        self.fetch_completed(stripe_id, false);
+                        self.fetch_completed(stripe_id, false, now);
                         continue;
                     }
                 }
                 Some(FetchState::Flushing) => {
-                    self.fetch_completed(stripe_id, success);
+                    self.fetch_completed(stripe_id, success, now);
                 }
                 _ => {
                     error!("Unexpected state for stripe {stripe_id} after write");
@@ -302,7 +356,7 @@ impl StripeFetcher {
         }
     }
 
-    fn fetch_completed(&mut self, stripe_id: usize, success: bool) {
+    fn fetch_completed(&mut self, stripe_id: usize, success: bool, now: Instant) {
         debug!("Fetch completed for stripe {stripe_id}, success={success}");
 
         if let Some(buf) = self.allocated_buffers.remove(&stripe_id) {
@@ -321,9 +375,12 @@ impl StripeFetcher {
         let retries = self.stripe_fetch_retries.entry(stripe_id).or_insert(0);
         if *retries < MAX_FETCH_RETRIES {
             *retries += 1;
-            warn!("Retrying stripe {stripe_id}, attempt {retries}");
-            self.fetch_queue.push_back(stripe_id);
-            self.stripe_states.insert(stripe_id, FetchState::Queued);
+            let retry = *retries;
+            let delay = self.retry_delay(retry);
+            warn!("Retrying stripe {stripe_id} in {delay:?}, attempt {retry}");
+            self.waiting_retries.push((now + delay, stripe_id));
+            self.stripe_states
+                .insert(stripe_id, FetchState::WaitingRetry);
         } else {
             error!("Stripe {stripe_id} failed after {MAX_FETCH_RETRIES} retries");
             self.shared_metadata_state.set_stripe_failed(stripe_id);
@@ -661,48 +718,72 @@ mod tests {
         }
     }
 
+    fn fail_fetch(state: &mut TestState, stripe_id: usize, now: Instant) {
+        let buf = state.fetcher.buffer_pool.get_buffer().unwrap();
+        state.fetcher.allocated_buffers.insert(stripe_id, buf);
+        state.fetcher.fetch_completed(stripe_id, false, now);
+    }
+
     #[test]
     fn test_retry_logic() {
         let mut state = prep(false);
-        let buf = state.fetcher.buffer_pool.get_buffer().unwrap();
-        state.fetcher.allocated_buffers.insert(0, buf);
+        let now = Instant::now();
 
-        state.fetcher.fetch_completed(0, false);
-        assert!(!state.fetcher.fetch_queue.is_empty());
-        state.fetcher.fetch_queue.pop_front();
-        assert_eq!(
-            state.fetcher.stripe_states.get(&0),
-            Some(&FetchState::Queued)
-        );
-        assert_eq!(state.fetcher.stripe_fetch_retries.get(&0), Some(&1));
+        for retry in 1..=MAX_FETCH_RETRIES {
+            fail_fetch(&mut state, 0, now);
+            assert_eq!(
+                state.fetcher.stripe_states.get(&0),
+                Some(&FetchState::WaitingRetry)
+            );
+            assert_eq!(state.fetcher.stripe_fetch_retries.get(&0), Some(&retry));
+            assert!(!state.fetcher.shared_metadata_state.is_stripe_failed(0));
+            state.fetcher.waiting_retries.clear();
+        }
 
-        let buf = state.fetcher.buffer_pool.get_buffer().unwrap();
-        state.fetcher.allocated_buffers.insert(0, buf);
-
-        assert!(!state.fetcher.shared_metadata_state.is_stripe_failed(0));
-
-        state.fetcher.fetch_completed(0, false);
-        assert!(!state.fetcher.fetch_queue.is_empty());
-        state.fetcher.fetch_queue.pop_front();
-        assert_eq!(state.fetcher.stripe_fetch_retries.get(&0), Some(&2));
-
-        let buf = state.fetcher.buffer_pool.get_buffer().unwrap();
-        state.fetcher.allocated_buffers.insert(0, buf);
-
-        assert!(!state.fetcher.shared_metadata_state.is_stripe_failed(0));
-
-        state.fetcher.fetch_completed(0, false);
-        assert!(!state.fetcher.fetch_queue.is_empty());
-        state.fetcher.fetch_queue.pop_front();
-        assert_eq!(state.fetcher.stripe_fetch_retries.get(&0), Some(&3));
-
-        let buf = state.fetcher.buffer_pool.get_buffer().unwrap();
-        state.fetcher.allocated_buffers.insert(0, buf);
-
-        state.fetcher.fetch_completed(0, false);
-        assert!(state.fetcher.fetch_queue.is_empty());
+        fail_fetch(&mut state, 0, now);
+        assert!(state.fetcher.waiting_retries.is_empty());
         assert_eq!(state.fetcher.stripe_states.get(&0), None);
         assert!(state.fetcher.shared_metadata_state.is_stripe_failed(0));
+    }
+
+    #[test]
+    fn a_failed_fetch_is_retried_only_after_its_delay() {
+        let mut state = prep(false);
+        let now = Instant::now();
+
+        fail_fetch(&mut state, 0, now);
+        let (due, stripe_id) = state.fetcher.waiting_retries[0];
+        assert_eq!(stripe_id, 0);
+        assert!(due >= now + RETRY_BASE_DELAY / 2 && due <= now + RETRY_BASE_DELAY);
+        assert!(!state.fetcher.busy());
+        assert!(state.fetcher.next_retry_delay().is_some());
+
+        state.fetcher.update_at(due - Duration::from_millis(1));
+        assert_eq!(
+            state.fetcher.stripe_states.get(&0),
+            Some(&FetchState::WaitingRetry)
+        );
+
+        for _ in 0..10 {
+            state.fetcher.update_at(due);
+        }
+        assert_eq!(state.fetcher.take_finished_fetches(), vec![(0, true)]);
+        assert!(state.fetcher.next_retry_delay().is_none());
+    }
+
+    #[test]
+    fn retry_delays_double_up_to_the_maximum() {
+        let state = prep(false);
+        for (retry, expected) in [(1, 1), (2, 2), (3, 4), (5, 16), (6, 30), (10, 30)] {
+            let expected = Duration::from_secs(expected);
+            for _ in 0..20 {
+                let delay = state.fetcher.retry_delay(retry);
+                assert!(
+                    delay >= expected / 2 && delay <= expected,
+                    "retry {retry}: {delay:?}"
+                );
+            }
+        }
     }
 
     #[test]

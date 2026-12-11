@@ -2,6 +2,9 @@ use serde::Deserialize;
 
 use crate::{backends::SECTOR_SIZE, config::v2::MAX_NUM_QUEUES, ubiblk_error};
 
+/// edk2 sends at most 1 GiB per request.
+const MAX_REQUEST_SIZE_LIMIT: u32 = 1 << 30;
+
 /// I/O engine selection.
 #[derive(Debug, Clone, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "snake_case")]
@@ -23,6 +26,13 @@ pub struct TuningSection {
     pub seg_size_max: u32,
     #[serde(default = "default_seg_count_max")]
     pub seg_count_max: u32,
+    /// Size of the per-queue vhost buffer for requests above
+    /// seg_count_max * seg_size_max, which drivers that do not negotiate
+    /// seg_max and size_max, such as edk2, may send. Not allocated if not
+    /// above seg_count_max * seg_size_max. Requests larger than
+    /// max(max_request_size, seg_count_max * seg_size_max) fail.
+    #[serde(default = "default_max_request_size")]
+    pub max_request_size: u32,
     /// Advertised physical block size in bytes.
     #[serde(default = "default_io_size")]
     pub physical_block_size: u32,
@@ -54,6 +64,7 @@ impl Default for TuningSection {
             queue_size: default_queue_size(),
             seg_size_max: default_seg_size_max(),
             seg_count_max: default_seg_count_max(),
+            max_request_size: default_max_request_size(),
             physical_block_size: default_io_size(),
             min_io_size: default_io_size(),
             opt_io_size: default_io_size(),
@@ -129,6 +140,14 @@ impl TuningSection {
                 )
             }));
         }
+        if self.max_request_size > MAX_REQUEST_SIZE_LIMIT {
+            return Err(ubiblk_error!(InvalidParameter {
+                description: format!(
+                    "max_request_size {} is out of range (must be at most {MAX_REQUEST_SIZE_LIMIT})",
+                    self.max_request_size
+                )
+            }));
+        }
         if let Some(cpus) = &self.cpus {
             if cpus.len() != self.num_queues {
                 return Err(ubiblk_error!(InvalidParameter {
@@ -166,6 +185,10 @@ fn default_seg_size_max() -> u32 {
 
 fn default_seg_count_max() -> u32 {
     4
+}
+
+fn default_max_request_size() -> u32 {
+    32 << 20
 }
 
 fn default_io_size() -> u32 {
@@ -284,6 +307,20 @@ mod tests {
         assert!(tuning.validate().is_err());
         tuning.seg_count_max = 257;
         assert!(tuning.validate().is_err());
+    }
+
+    #[test]
+    fn tuning_section_rejects_invalid_max_request_size() {
+        let mut tuning = TuningSection {
+            seg_count_max: 64,
+            seg_size_max: 1 << 20,
+            ..Default::default()
+        };
+        tuning.validate().unwrap();
+        tuning.max_request_size = (1 << 30) + 1;
+        assert!(tuning.validate().is_err());
+        tuning.max_request_size = 1 << 30;
+        tuning.validate().unwrap();
     }
 
     #[test]

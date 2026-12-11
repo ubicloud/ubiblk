@@ -366,7 +366,7 @@ class Cases(Suite):
             return
         self.truncate_stripe_bodies(prefix, max_failures_per_object=2)
         with self.lazy_device(prefix) as dev:
-            stripes = dev.wait_for(lambda s: s["fetched"] == s["source"], timeout=60)
+            dev.wait_for(lambda s: s["fetched"] == s["source"], timeout=60)
             log = dev.log_text()
             self.clear_rules()
             if dev.disk_bytes() != (self.work / "base.raw").read_bytes():

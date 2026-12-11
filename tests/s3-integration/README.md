@@ -2,8 +2,9 @@
 
 End-to-end tests that archive a ubiblk device to a **real** S3-compatible bucket
 and read it back, exercising a variety of error conditions along the way. They
-are written in Python and drive the `archive`, `export-archive`, and
-`init-metadata` binaries — nothing here is a Rust `cargo test`.
+are written in Python and drive the `archive`, `export-archive`,
+`init-metadata`, and `vhost-backend` binaries — nothing here is a Rust
+`cargo test`.
 
 Fault injection (throttles, 5xx, latency) is done with
 [r2proxy](https://github.com/ubicloud/r2proxy), a MITM proxy placed in front of
@@ -22,6 +23,11 @@ it forwards to (and re-signs for) the real store.
 | `access_denied_fails_fast` | A non-retryable 403 fails without a long backoff. |
 | `latency_injection_still_round_trips` | Injected latency does not break the round-trip. |
 | `get_object_error_fails_export` | A 500 on `GetObject` fails the export. |
+| `lazy_fetch_catches_up` | A backend with an archive stripe source and `autofetch` fetches the whole device in the background. |
+
+The lazy fetch cases start a `vhost-backend` with no guest attached. The
+background fetch doesn't need one, and its progress is read from the `status`
+RPC.
 
 ## Files
 
@@ -39,7 +45,7 @@ Build the binaries once, then provide the **real** store's endpoint, bucket, and
 keys and run the launcher; it takes care of the proxy, the config, and cleanup:
 
 ```sh
-cargo build --bin archive --bin export-archive --bin init-metadata
+cargo build --bin archive --bin export-archive --bin init-metadata --bin vhost-backend
 
 S3_INTEGRATION_TESTS_ENDPOINT=https://<account>.r2.cloudflarestorage.com \
 S3_INTEGRATION_TESTS_BUCKET=my-test-bucket \

@@ -79,6 +79,9 @@ cpus = [0, 1, 2, 3]
 io_engine = "io_uring"
 write_through = false
 direct_io = true
+
+[tuning.fetch_retry]
+max_retries = 3
 ```
 
 | Field | Type | Default | Valid range | Description |
@@ -115,6 +118,15 @@ kernel. They do not resize or coalesce requests and do not change ubiblk's
 512-byte metadata updates. Existing configurations that omit these fields use
 the new defaults: vhost-user now advertises 4 KiB physical, minimum, and optimal
 sizes instead of 512 bytes; ublk's defaults remain 4 KiB.
+
+### `[tuning.fetch_retry]`
+
+How a stripe whose fetch from the [stripe source](#stripe_source) failed is
+retried.
+
+| Field | Type | Default | Valid range | Description |
+|-------|------|---------|-------------|-------------|
+| `max_retries` | integer | 3 | 0–16384 | How many times a failed fetch is retried before the stripe is marked as failed. `0` disables retries |
 
 ## `[encryption]`
 

@@ -3,7 +3,10 @@ use super::{
     stripe_fetcher::StripeFetcher,
 };
 
-use crate::{block_device::BlockDevice, stripe_source::StripeSource, Result};
+use crate::{
+    block_device::BlockDevice, config::v2::tuning::FetchRetryConfig, stripe_source::StripeSource,
+    Result,
+};
 use log::error;
 
 pub struct LazyTask {
@@ -13,6 +16,7 @@ pub struct LazyTask {
 }
 
 impl LazyTask {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         stripe_source: Box<dyn StripeSource>,
         target_dev: &dyn BlockDevice,
@@ -20,6 +24,7 @@ impl LazyTask {
         alignment: usize,
         autofetch: bool,
         disposable_volume_optimizations: bool,
+        fetch_retry: &FetchRetryConfig,
         metadata_state: SharedMetadataState,
     ) -> Result<Self> {
         let source_sector_count = stripe_source.sector_count();
@@ -38,6 +43,7 @@ impl LazyTask {
             alignment,
             autofetch,
             !disposable_volume_optimizations,
+            fetch_retry,
         )?;
         Ok(LazyTask {
             stripe_fetcher,
@@ -121,6 +127,7 @@ mod tests {
             4096,
             false,
             false,
+            &FetchRetryConfig::default(),
             metadata_state.clone(),
         )
         .unwrap();
@@ -157,6 +164,7 @@ mod tests {
             4096,
             false,
             false,
+            &FetchRetryConfig::default(),
             metadata_state,
         )
         .expect("a lazy task should support a null source device");

@@ -7,6 +7,7 @@ mod tests {
         metadata_flags, BgWorker, BlockDevice, IoChannel,
     };
     use crate::block_device::{shared_buffer, SharedBuffer};
+    use crate::config::v2::tuning::FetchRetryConfig;
     use std::cell::RefCell;
     use std::sync::{
         atomic::{AtomicBool, Ordering},
@@ -86,6 +87,7 @@ mod tests {
                 SECTOR_SIZE,
                 false,
                 false,
+                &FetchRetryConfig::default(),
                 metadata_state.clone(),
             )
             .unwrap();
@@ -131,6 +133,7 @@ mod tests {
                 SECTOR_SIZE,
                 false,
                 false,
+                &FetchRetryConfig::default(),
                 metadata_state.clone(),
             )
             .unwrap();

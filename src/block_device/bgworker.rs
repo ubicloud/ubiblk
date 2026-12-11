@@ -1,4 +1,4 @@
-use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 
 use log::{error, info};
 
@@ -71,15 +71,29 @@ impl BgWorker {
         }
     }
 
+    /// Waits for a request, but no longer than until the lazy task has work
+    /// of its own to do.
+    fn wait_for_request(&mut self) {
+        let wakeup = self.lazy.as_ref().and_then(|lazy| lazy.next_wakeup());
+        let received = match wakeup {
+            Some(timeout) => self.requests.recv_timeout(timeout),
+            None => self.requests.recv().map_err(RecvTimeoutError::from),
+        };
+        match received {
+            Ok(req) => self.process_request(req),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                error!("Request channel disconnected, stopping worker");
+                self.done = true;
+            }
+        }
+    }
+
     pub fn receive_requests(&mut self, block: bool) {
         if block {
-            match self.requests.recv() {
-                Ok(req) => self.process_request(req),
-                Err(e) => {
-                    error!("Failed to receive request: {e}, stopping worker");
-                    self.done = true;
-                    return;
-                }
+            self.wait_for_request();
+            if self.done {
+                return;
             }
         }
 

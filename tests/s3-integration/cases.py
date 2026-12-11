@@ -316,6 +316,34 @@ class Cases(Suite):
             else:
                 self.ok(name)
 
+    def case_lazy_fetch_recovers_failed_stripes(self):
+        # While every download breaks, the backend runs out of retries and
+        # reports the stripes as failed. It keeps retrying them, so once
+        # downloads work again the device catches up without a restart.
+        # Running out of retries takes about three minutes of backoff.
+        self.clear_rules()
+        name = "lazy_fetch_recovers_failed_stripes"
+        prefix = self.store_prefix("lazy-failed")
+        ok, _ = self.archive(prefix)
+        if not ok:
+            self.notok(name, "archive failed")
+            return
+        self.truncate_stripe_bodies(prefix)
+        with self.lazy_device(prefix) as dev:
+            try:
+                failed = dev.wait_for(lambda s: s["failed"] == s["source"], timeout=360)
+            finally:
+                self.clear_rules()
+            recovered = dev.wait_for(lambda s: s["fetched"] == s["source"], timeout=120)
+            if failed["fetched"] != 0 or failed["source"] != STRIPE_COUNT:
+                self.notok(name, f"unexpected stripe counts while failing: {failed}")
+            elif recovered["failed"] != 0:
+                self.notok(name, f"unexpected stripe counts after recovery: {recovered}")
+            elif dev.disk_bytes() != (self.work / "base.raw").read_bytes():
+                self.notok(name, "fetched bytes differ from source")
+            else:
+                self.ok(name)
+
     CASES = [
         case_roundtrip_plain,
         case_roundtrip_encrypted_zstd,
@@ -327,6 +355,7 @@ class Cases(Suite):
         case_get_object_error_fails_export,
         case_lazy_fetch_catches_up,
         case_lazy_fetch_retries_broken_downloads,
+        case_lazy_fetch_recovers_failed_stripes,
     ]
 
 

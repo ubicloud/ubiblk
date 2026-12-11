@@ -155,11 +155,23 @@ async fn fetch_object(ctx: &WorkerContext, key: &str) -> Result<Vec<u8>> {
 
     let bytes = output.body.collect().await.map_err(|err| {
         crate::ubiblk_error!(ArchiveError {
-            description: format!("Failed to read object body: {err}"),
+            description: format!("Failed to read object body: {}", error_chain(&err)),
         })
     })?;
 
     Ok(bytes.to_vec())
+}
+
+/// `ByteStreamError` displays as "streaming error" whatever went wrong; the
+/// cause is only in its sources.
+fn error_chain(err: &dyn std::error::Error) -> String {
+    let mut description = err.to_string();
+    let mut source = err.source();
+    while let Some(err) = source {
+        description.push_str(&format!(": {err}"));
+        source = err.source();
+    }
+    description
 }
 
 #[cfg(test)]
@@ -222,6 +234,27 @@ mod tests {
         assert!(msg.contains("metadata.json"), "missing key: {msg}");
         assert!(!msg.contains("status="), "should omit status: {msg}");
         assert!(!msg.contains("code="), "should omit code: {msg}");
+    }
+
+    #[test]
+    fn error_chain_includes_every_source() {
+        #[derive(Debug)]
+        struct Outer(std::io::Error);
+        impl std::fmt::Display for Outer {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("streaming error")
+            }
+        }
+        impl std::error::Error for Outer {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+        let err = Outer(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "reset by peer",
+        ));
+        assert_eq!(error_chain(&err), "streaming error: reset by peer");
     }
 
     fn spawn_test_workers(

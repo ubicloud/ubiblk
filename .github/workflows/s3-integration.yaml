@@ -103,7 +103,7 @@ jobs:
 
       - name: Build ubiblk binaries
         if: steps.guard.outputs.enabled == 'true'
-        run: cargo build --bin archive --bin export-archive --bin init-metadata
+        run: cargo build --bin archive --bin export-archive --bin init-metadata --bin vhost-backend
 
       - name: Run S3 integration tests
         if: steps.guard.outputs.enabled == 'true'

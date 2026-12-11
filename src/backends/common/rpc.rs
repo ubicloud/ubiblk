@@ -410,6 +410,7 @@ mod tests {
         metadata.stripe_headers[2] |= metadata_flags::FETCHED;
 
         let shared_state = SharedMetadataState::new(&metadata);
+        shared_state.set_stripe_failed(5);
         let reporter = StatusReporter::new(shared_state, 64 * 2048);
 
         let handle = start_rpc_server(&path, Some(reporter), vec![], None)
@@ -423,6 +424,7 @@ mod tests {
         assert!(status.get("stripes").is_some());
         let stripes = &status["stripes"];
         assert_eq!(stripes["fetched"], 2);
+        assert_eq!(stripes["failed"], 1);
         assert_eq!(stripes["source"], 16);
         assert_eq!(stripes["total"], 64);
     }

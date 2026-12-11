@@ -10,6 +10,7 @@ pub struct SharedMetadataState {
     stripe_write_states: Arc<Vec<AtomicU8>>,
     stripe_sector_count_shift: u8,
     fetched_stripes_count: Arc<AtomicU64>,
+    failed_stripes_count: Arc<AtomicU64>,
     source_stripes_count: Arc<AtomicU64>,
 }
 
@@ -48,6 +49,7 @@ impl SharedMetadataState {
             stripe_write_states: Arc::new(stripe_write_states),
             stripe_sector_count_shift: metadata.stripe_sector_count_shift,
             fetched_stripes_count: Arc::new(AtomicU64::new(fetched_stripes_count)),
+            failed_stripes_count: Arc::new(AtomicU64::new(0)),
             source_stripes_count: Arc::new(AtomicU64::new(source_stripes_count)),
         }
     }
@@ -84,6 +86,9 @@ impl SharedMetadataState {
             if prev != Fetched && prev != NoSource {
                 self.fetched_stripes_count.fetch_add(1, Ordering::AcqRel);
             }
+            if prev == Failed {
+                self.failed_stripes_count.fetch_sub(1, Ordering::AcqRel);
+            }
         }
         if header & metadata_flags::WRITTEN != 0 {
             self.stripe_write_states[stripe_id].store(Written, Ordering::Release)
@@ -91,7 +96,10 @@ impl SharedMetadataState {
     }
 
     pub fn set_stripe_failed(&self, stripe_id: usize) {
-        self.stripe_fetch_states[stripe_id].store(Failed, Ordering::Release)
+        let prev = self.stripe_fetch_states[stripe_id].swap(Failed, Ordering::AcqRel);
+        if prev != Failed {
+            self.failed_stripes_count.fetch_add(1, Ordering::AcqRel);
+        }
     }
 
     #[cfg(test)]
@@ -101,6 +109,10 @@ impl SharedMetadataState {
 
     pub fn fetched_stripes(&self) -> u64 {
         self.fetched_stripes_count.load(Ordering::Acquire)
+    }
+
+    pub fn failed_stripes(&self) -> u64 {
+        self.failed_stripes_count.load(Ordering::Acquire)
     }
 
     pub fn source_stripes(&self) -> u64 {
@@ -193,5 +205,14 @@ mod tests {
         assert_eq!(state.stripe_fetch_state(stripe_id), Failed);
         assert!(state.is_stripe_failed(stripe_id));
         assert!(!state.stripe_fetched(stripe_id));
+        assert_eq!(state.failed_stripes(), 1);
+
+        state.set_stripe_failed(stripe_id);
+        assert_eq!(state.failed_stripes(), 1);
+
+        state.set_stripe_header(stripe_id, metadata_flags::FETCHED);
+        assert!(state.stripe_fetched(stripe_id));
+        assert_eq!(state.failed_stripes(), 0);
+        assert_eq!(state.fetched_stripes(), 1);
     }
 }

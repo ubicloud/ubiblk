@@ -129,6 +129,7 @@ $ echo '{"command": "status"}' | nc -U -q 0 /path/to/rpc.sock | jq .
 {
   "status": {
     "stripes": {
+      "failed": 0,
       "fetched": 265,
       "source": 3584,
       "total": 40960

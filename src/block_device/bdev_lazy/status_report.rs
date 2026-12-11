@@ -6,6 +6,10 @@ struct StripesRecord {
     total: u64,
     source: u64,
     fetched: u64,
+    /// Stripes whose fetch was given up on. They are still retried, so the
+    /// count can go down.
+    #[serde(default)]
+    failed: u64,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -14,12 +18,13 @@ pub struct StatusReport {
 }
 
 impl StatusReport {
-    pub fn new(total: u64, source: u64, fetched: u64) -> Self {
+    pub fn new(total: u64, source: u64, fetched: u64, failed: u64) -> Self {
         StatusReport {
             stripes: StripesRecord {
                 total,
                 source,
                 fetched,
+                failed,
             },
         }
     }
@@ -46,6 +51,7 @@ impl StatusReporter {
             total_stripes,
             self.shared_state.source_stripes(),
             self.shared_state.fetched_stripes(),
+            self.shared_state.failed_stripes(),
         )
     }
 }

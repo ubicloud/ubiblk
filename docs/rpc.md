@@ -47,7 +47,14 @@ Returns the background worker status report.
 - Top-level object with:
   - `status` (object or `null`):
     - `null` when no background worker is active.
-    - Otherwise, a status object from the backend reporter.
+    - Otherwise, a status object from the backend reporter. `stripes` has
+      these counts:
+      - `total`: stripes of the device.
+      - `source`: stripes that have data in the stripe source.
+      - `fetched`: source stripes that have been fetched. The device has
+        caught up with its source when this equals `source`.
+      - `failed`: source stripes whose fetch failed repeatedly. I/O on them
+        fails. They are still retried, so this can go back down.
 
 **Example response**
 
@@ -55,6 +62,7 @@ Returns the background worker status report.
 {
   "status": {
     "stripes": {
+      "failed": 0,
       "fetched": 265,
       "source": 3584,
       "total": 40960

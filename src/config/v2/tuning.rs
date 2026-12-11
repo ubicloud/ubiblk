@@ -11,6 +11,40 @@ pub enum IoEngine {
     Sync,
 }
 
+pub const MAX_FETCH_RETRIES: u32 = 16384;
+
+/// How a stripe whose fetch from the stripe source failed is retried.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct FetchRetryConfig {
+    /// How many times a failed fetch is retried before the stripe is marked
+    /// as failed.
+    #[serde(default = "default_fetch_max_retries")]
+    pub max_retries: u32,
+}
+
+impl Default for FetchRetryConfig {
+    fn default() -> Self {
+        Self {
+            max_retries: default_fetch_max_retries(),
+        }
+    }
+}
+
+impl FetchRetryConfig {
+    pub fn validate(&self) -> crate::Result<()> {
+        if self.max_retries > MAX_FETCH_RETRIES {
+            return Err(ubiblk_error!(InvalidParameter {
+                description: format!(
+                    "fetch_retry.max_retries {} is out of range (must be 0..={MAX_FETCH_RETRIES})",
+                    self.max_retries
+                ),
+            }));
+        }
+        Ok(())
+    }
+}
+
 /// Performance tuning knobs.
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -45,6 +79,8 @@ pub struct TuningSection {
     /// volumes.
     #[serde(default = "default_direct_io")]
     pub direct_io: bool,
+    #[serde(default)]
+    pub fetch_retry: FetchRetryConfig,
 }
 
 impl Default for TuningSection {
@@ -62,6 +98,7 @@ impl Default for TuningSection {
             io_engine: IoEngine::default(),
             write_through: false,
             direct_io: default_direct_io(),
+            fetch_retry: FetchRetryConfig::default(),
         }
     }
 }
@@ -148,7 +185,7 @@ impl TuningSection {
                 )
             }));
         }
-        Ok(())
+        self.fetch_retry.validate()
     }
 }
 
@@ -180,6 +217,10 @@ fn default_poll_timeout_us() -> u64 {
     1000
 }
 
+fn default_fetch_max_retries() -> u32 {
+    3
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,6 +229,32 @@ mod tests {
     fn default_tuning_section_is_valid() {
         let tuning = TuningSection::default();
         assert!(tuning.validate().is_ok());
+    }
+
+    #[test]
+    fn fetch_retry_defaults_to_three_retries() {
+        for input in ["", "[fetch_retry]"] {
+            let tuning: TuningSection = toml::from_str(input).unwrap();
+            assert_eq!(tuning.fetch_retry.max_retries, 3);
+        }
+    }
+
+    #[test]
+    fn fetch_retry_max_retries_is_limited() {
+        for max_retries in [0, 1, MAX_FETCH_RETRIES] {
+            let input = format!("[fetch_retry]\nmax_retries = {max_retries}");
+            let tuning: TuningSection = toml::from_str(&input).unwrap();
+            assert_eq!(tuning.fetch_retry.max_retries, max_retries);
+            tuning.validate().unwrap();
+        }
+
+        let input = format!("[fetch_retry]\nmax_retries = {}", MAX_FETCH_RETRIES + 1);
+        let tuning: TuningSection = toml::from_str(&input).unwrap();
+        let err = tuning.validate().unwrap_err().to_string();
+        assert!(err.contains("fetch_retry.max_retries"), "{err}");
+
+        assert!(toml::from_str::<TuningSection>("[fetch_retry]\nmax_retries = -1").is_err());
+        assert!(toml::from_str::<TuningSection>("[fetch_retry]\nretries = 1").is_err());
     }
 
     #[test]

@@ -8,13 +8,13 @@ use super::retry_policy::{RetryDecision, RetryPolicy};
 use crate::{
     block_device::SharedMetadataState,
     block_device::STRIPE_SECTOR_SIZE,
+    config::v2::tuning::FetchRetryConfig,
     stripe_source::{BlockDeviceStripeSource, StripeSource},
     utils::aligned_buffer_pool::AlignedBufferPool,
     Result,
 };
 
 const MAX_CONCURRENT_FETCHES: usize = 16;
-const MAX_FETCH_RETRIES: u8 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FetchState {
@@ -46,6 +46,7 @@ pub struct StripeFetcher {
 }
 
 impl StripeFetcher {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         stripe_source: Box<dyn StripeSource>,
         target_dev: &dyn BlockDevice,
@@ -54,6 +55,7 @@ impl StripeFetcher {
         alignment: usize,
         autofetch: bool,
         flush_fetches: bool,
+        fetch_retry: &FetchRetryConfig,
     ) -> Result<Self> {
         let fetch_target_channel = target_dev.create_channel()?;
 
@@ -95,7 +97,7 @@ impl StripeFetcher {
             buffer_pool,
             shared_metadata_state,
             stripe_states: HashMap::new(),
-            retry_policy: RetryPolicy::new(MAX_FETCH_RETRIES),
+            retry_policy: RetryPolicy::new(fetch_retry),
             allocated_buffers: HashMap::new(),
             finished_fetches: Vec::new(),
             autofetch,
@@ -381,6 +383,7 @@ mod tests {
             STRIPE_SECTOR_SIZE,
             autofetch,
             flush_fetches,
+            &FetchRetryConfig::default(),
         )
         .unwrap();
 
@@ -492,6 +495,7 @@ mod tests {
             STRIPE_SECTOR_SIZE,
             false,
             true,
+            &FetchRetryConfig::default(),
         )
         .unwrap();
 

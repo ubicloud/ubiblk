@@ -16,7 +16,7 @@ use crate::{
         self, BgWorker, BgWorkerRequest, BlockDevice, LazyTask, SharedMetadataState,
         StatusReporter, SyncBlockDevice, UbiMetadata, UringBlockDevice,
     },
-    config::v2,
+    config::v2::{self, tuning::FetchRetryConfig},
     stripe_source::{StripeSource, StripeSourceBuilder},
     utils::aligned_buffer::BUFFER_ALIGNMENT,
     Result, ResultExt,
@@ -37,6 +37,7 @@ struct BgWorkerConfig {
     alignment: usize,
     autofetch: bool,
     disposable_volume_optimizations: bool,
+    fetch_retry: FetchRetryConfig,
     shared_state: SharedMetadataState,
     receiver: Receiver<BgWorkerRequest>,
 }
@@ -186,6 +187,7 @@ impl BackendEnv {
                 .as_ref()
                 .is_some_and(|stripe_source| stripe_source.autofetch()),
             disposable_volume_optimizations: config.danger_zone.disposable_volume_optimizations(),
+            fetch_retry: config.tuning.fetch_retry.clone(),
             shared_state,
             receiver: bgworker_receiver,
         };
@@ -291,6 +293,7 @@ impl BackendEnv {
             alignment,
             autofetch,
             disposable_volume_optimizations,
+            fetch_retry,
             shared_state,
             receiver,
         } = config;
@@ -311,6 +314,7 @@ impl BackendEnv {
             alignment,
             autofetch,
             disposable_volume_optimizations,
+            &fetch_retry,
             shared_state,
         )?;
         let mut worker = BgWorker::new(receiver);
@@ -878,6 +882,7 @@ source.inline = "test-credentials"
                 alignment: 4096,
                 autofetch: false,
                 disposable_volume_optimizations: false,
+                fetch_retry: FetchRetryConfig::default(),
                 shared_state,
                 receiver,
             },

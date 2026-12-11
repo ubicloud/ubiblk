@@ -25,6 +25,8 @@ it forwards to (and re-signs for) the real store.
 | `get_object_error_fails_export` | A 500 on `GetObject` fails the export. |
 | `lazy_fetch_catches_up` | A backend with an archive stripe source and `autofetch` fetches the whole device in the background. |
 | `lazy_fetch_retries_broken_downloads` | Stripe downloads that break partway through the body are retried until the device catches up, and the log says why they failed. |
+| `lazy_fetch_gives_up_after_max_retries` | While every stripe download breaks, each stripe is retried 3 times, after 200, 400 and 800 ms, and then given up on. |
+| `lazy_fetch_honors_retry_settings` | With `[tuning.fetch_retry]` set to 6 retries and short delays, a device catches up although every stripe download breaks 5 times. |
 
 The lazy fetch cases start a `vhost-backend` with no guest attached. The
 background fetch doesn't need one, and its progress is read from the `status`

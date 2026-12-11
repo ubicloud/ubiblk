@@ -6,7 +6,7 @@ are written in Python and drive the `archive`, `export-archive`,
 `init-metadata`, and `vhost-backend` binaries — nothing here is a Rust
 `cargo test`.
 
-Fault injection (throttles, 5xx, latency) is done with
+Fault injection (throttles, 5xx, latency, broken downloads) is done with
 [r2proxy](https://github.com/ubicloud/r2proxy), a MITM proxy placed in front of
 the bucket: the launcher starts it on a loopback port, the tests point at it, and
 it forwards to (and re-signs for) the real store.
@@ -24,6 +24,7 @@ it forwards to (and re-signs for) the real store.
 | `latency_injection_still_round_trips` | Injected latency does not break the round-trip. |
 | `get_object_error_fails_export` | A 500 on `GetObject` fails the export. |
 | `lazy_fetch_catches_up` | A backend with an archive stripe source and `autofetch` fetches the whole device in the background. |
+| `lazy_fetch_retries_broken_downloads` | Stripe downloads that break partway through the body are retried until the device catches up, and the log says why they failed. |
 
 The lazy fetch cases start a `vhost-backend` with no guest attached. The
 background fetch doesn't need one, and its progress is read from the `status`

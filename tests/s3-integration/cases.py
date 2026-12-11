@@ -44,6 +44,9 @@ STRIPE_SIZE = "128K"
 STRIPE_SECTOR_COUNT_SHIFT = 8  # 128K stripes
 STRIPE_COUNT = DEVICE_MB * 1024 // 128
 ARCHIVE_KEK = "0123456789abcdef0123456789abcdef"
+# What the S3 client's "streaming error" is caused by when r2proxy drops the
+# connection in the middle of a body.
+BODY_ERROR_CAUSE = "streaming error: error reading a body from connection"
 
 
 class Cases(Suite):
@@ -276,6 +279,43 @@ class Cases(Suite):
             else:
                 self.ok(name)
 
+    def truncate_stripe_bodies(self, prefix, max_failures_per_object=0):
+        """Make downloads of the archive's stripe objects break partway
+        through the body, which the S3 client reports to its caller instead of
+        retrying."""
+        self.inject_rule({
+            "op": "GetObject",
+            "key": f"{prefix}/data/*",
+            "truncate_body": 1000,
+            "max_failures_per_object": max_failures_per_object,
+        })
+
+    def case_lazy_fetch_retries_broken_downloads(self):
+        # Every stripe's download breaks twice. The backend retries each one
+        # after a delay and still catches up, and logs why a download failed.
+        self.clear_rules()
+        name = "lazy_fetch_retries_broken_downloads"
+        prefix = self.store_prefix("lazy-retry")
+        ok, _ = self.archive(prefix)
+        if not ok:
+            self.notok(name, "archive failed")
+            return
+        self.truncate_stripe_bodies(prefix, max_failures_per_object=2)
+        with self.lazy_device(prefix) as dev:
+            stripes = dev.wait_for(lambda s: s["fetched"] == s["source"], timeout=60)
+            log = dev.log_text()
+            self.clear_rules()
+            if stripes["failed"] != 0:
+                self.notok(name, f"unexpected stripe counts: {stripes}")
+            elif dev.disk_bytes() != (self.work / "base.raw").read_bytes():
+                self.notok(name, "fetched bytes differ from source")
+            elif "Retrying stripe" not in log:
+                self.notok(name, "no download was retried")
+            elif BODY_ERROR_CAUSE not in log:
+                self.notok(name, "the log doesn't say why a download failed")
+            else:
+                self.ok(name)
+
     CASES = [
         case_roundtrip_plain,
         case_roundtrip_encrypted_zstd,
@@ -286,6 +326,7 @@ class Cases(Suite):
         case_latency_round_trips,
         case_get_object_error_fails_export,
         case_lazy_fetch_catches_up,
+        case_lazy_fetch_retries_broken_downloads,
     ]
 
 
@@ -343,7 +384,8 @@ class LazyDevice:
         r(INIT_METADATA, "-f", str(self.config), "-s", str(STRIPE_SECTOR_COUNT_SHIFT))
         with open(self.log, "w") as log:
             self.process = subprocess.Popen(
-                [VHOST_BACKEND, "-f", str(self.config)], stdout=log, stderr=log
+                [VHOST_BACKEND, "-f", str(self.config)], stdout=log, stderr=log,
+                env={**os.environ, "RUST_LOG": "info"},
             )
         return self
 

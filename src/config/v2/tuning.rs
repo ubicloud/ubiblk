@@ -12,6 +12,9 @@ pub enum IoEngine {
 }
 
 pub const MAX_FETCH_RETRIES: u32 = 16384;
+pub const MAX_FETCH_INITIAL_DELAY_MS: u64 = 60_000;
+pub const MAX_FETCH_BACKOFF_MULTIPLIER: f64 = 10.0;
+pub const MAX_FETCH_MAX_DELAY_MS: u64 = 3_600_000;
 
 /// How a stripe whose fetch from the stripe source failed is retried.
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -21,12 +24,24 @@ pub struct FetchRetryConfig {
     /// as failed.
     #[serde(default = "default_fetch_max_retries")]
     pub max_retries: u32,
+    /// How long to wait before the first retry, in milliseconds.
+    #[serde(default = "default_fetch_initial_delay_ms")]
+    pub initial_delay_ms: u64,
+    /// What the delay is multiplied by after each retry.
+    #[serde(default = "default_fetch_backoff_multiplier")]
+    pub backoff_multiplier: f64,
+    /// The longest wait before a retry, in milliseconds.
+    #[serde(default = "default_fetch_max_delay_ms")]
+    pub max_delay_ms: u64,
 }
 
 impl Default for FetchRetryConfig {
     fn default() -> Self {
         Self {
             max_retries: default_fetch_max_retries(),
+            initial_delay_ms: default_fetch_initial_delay_ms(),
+            backoff_multiplier: default_fetch_backoff_multiplier(),
+            max_delay_ms: default_fetch_max_delay_ms(),
         }
     }
 }
@@ -38,6 +53,30 @@ impl FetchRetryConfig {
                 description: format!(
                     "fetch_retry.max_retries {} is out of range (must be 0..={MAX_FETCH_RETRIES})",
                     self.max_retries
+                ),
+            }));
+        }
+        if self.initial_delay_ms > MAX_FETCH_INITIAL_DELAY_MS {
+            return Err(ubiblk_error!(InvalidParameter {
+                description: format!(
+                    "fetch_retry.initial_delay_ms {} is out of range (must be 0..={MAX_FETCH_INITIAL_DELAY_MS})",
+                    self.initial_delay_ms
+                ),
+            }));
+        }
+        if !(1.0..=MAX_FETCH_BACKOFF_MULTIPLIER).contains(&self.backoff_multiplier) {
+            return Err(ubiblk_error!(InvalidParameter {
+                description: format!(
+                    "fetch_retry.backoff_multiplier {} is out of range (must be 1..={MAX_FETCH_BACKOFF_MULTIPLIER})",
+                    self.backoff_multiplier
+                ),
+            }));
+        }
+        if self.max_delay_ms < self.initial_delay_ms || self.max_delay_ms > MAX_FETCH_MAX_DELAY_MS {
+            return Err(ubiblk_error!(InvalidParameter {
+                description: format!(
+                    "fetch_retry.max_delay_ms {} is out of range (must be initial_delay_ms..={MAX_FETCH_MAX_DELAY_MS})",
+                    self.max_delay_ms
                 ),
             }));
         }
@@ -221,6 +260,18 @@ fn default_fetch_max_retries() -> u32 {
     3
 }
 
+fn default_fetch_initial_delay_ms() -> u64 {
+    200
+}
+
+fn default_fetch_backoff_multiplier() -> f64 {
+    2.0
+}
+
+fn default_fetch_max_delay_ms() -> u64 {
+    60_000
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,6 +306,51 @@ mod tests {
 
         assert!(toml::from_str::<TuningSection>("[fetch_retry]\nmax_retries = -1").is_err());
         assert!(toml::from_str::<TuningSection>("[fetch_retry]\nretries = 1").is_err());
+    }
+
+    #[test]
+    fn fetch_retry_backoff_defaults_to_200ms_doubling_up_to_a_minute() {
+        let tuning: TuningSection = toml::from_str("[fetch_retry]").unwrap();
+        assert_eq!(tuning.fetch_retry.initial_delay_ms, 200);
+        assert_eq!(tuning.fetch_retry.backoff_multiplier, 2.0);
+        assert_eq!(tuning.fetch_retry.max_delay_ms, 60_000);
+    }
+
+    #[test]
+    fn fetch_retry_backoff_is_limited() {
+        for input in [
+            "initial_delay_ms = 0\nmax_delay_ms = 0",
+            "initial_delay_ms = 60000\nmax_delay_ms = 3600000",
+            "initial_delay_ms = 500\nmax_delay_ms = 500",
+            "backoff_multiplier = 1",
+            "backoff_multiplier = 1.5",
+            "backoff_multiplier = 10.0",
+        ] {
+            let input = format!("[fetch_retry]\n{input}");
+            let tuning: TuningSection = toml::from_str(&input).unwrap();
+            tuning.validate().unwrap();
+        }
+
+        for (input, field) in [
+            (
+                "initial_delay_ms = 60001\nmax_delay_ms = 70000",
+                "initial_delay_ms",
+            ),
+            ("initial_delay_ms = 500\nmax_delay_ms = 499", "max_delay_ms"),
+            ("max_delay_ms = 3600001", "max_delay_ms"),
+            ("backoff_multiplier = 0.99", "backoff_multiplier"),
+            ("backoff_multiplier = 10.5", "backoff_multiplier"),
+            ("backoff_multiplier = nan", "backoff_multiplier"),
+            ("backoff_multiplier = inf", "backoff_multiplier"),
+        ] {
+            let input = format!("[fetch_retry]\n{input}");
+            let tuning: TuningSection = toml::from_str(&input).unwrap();
+            let err = tuning.validate().unwrap_err().to_string();
+            assert!(
+                err.contains(&format!("fetch_retry.{field}")),
+                "{input}: {err}"
+            );
+        }
     }
 
     #[test]

@@ -82,6 +82,9 @@ direct_io = true
 
 [tuning.fetch_retry]
 max_retries = 3
+initial_delay_ms = 200
+backoff_multiplier = 2
+max_delay_ms = 60000
 ```
 
 | Field | Type | Default | Valid range | Description |
@@ -127,6 +130,13 @@ retried.
 | Field | Type | Default | Valid range | Description |
 |-------|------|---------|-------------|-------------|
 | `max_retries` | integer | 3 | 0–16384 | How many times a failed fetch is retried before the stripe is marked as failed. `0` disables retries |
+| `initial_delay_ms` | integer | 200 | 0–60000 | Wait before the first retry (milliseconds). `0` retries at once |
+| `backoff_multiplier` | number | 2 | 1–10 | What the wait is multiplied by after each retry. `1` keeps it constant |
+| `max_delay_ms` | integer | 60000 | `initial_delay_ms`–3600000 | Longest wait before a retry (milliseconds) |
+
+With the defaults a stripe is retried after 200 ms, 400 ms and 800 ms. Guest
+I/O on a stripe that is waiting for a retry waits for the outcome, so larger
+values make that I/O wait longer before it fails.
 
 ## `[encryption]`
 

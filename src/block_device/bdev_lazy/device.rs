@@ -100,6 +100,15 @@ impl LazyIoChannel {
         StripesFetchStatus::Complete
     }
 
+    /// I/O on a failed stripe fails, but tells the background worker that the
+    /// stripe is wanted, so it is retried sooner.
+    fn request_failed_stripe_retry(&self, stripe_id: usize) {
+        let _ = self.bgworker_ch.send(BgWorkerRequest::Fetch {
+            stripe_id,
+            whole_stripe_write: false,
+        });
+    }
+
     fn request_stripes_all_not_fetched(&self, request: &RWRequest) -> bool {
         (request.stripe_id_first..=request.stripe_id_last)
             .all(|stripe_id| self.metadata_state.stripe_fetch_state(stripe_id) == NotFetched)
@@ -245,6 +254,7 @@ impl IoChannel for LazyIoChannel {
             StripesFetchStatus::Pending => {}
             StripesFetchStatus::Failed { stripe_id } => {
                 error!("Received a read request for a failed stripe: {stripe_id}");
+                self.request_failed_stripe_retry(stripe_id);
                 self.finished_requests.push((id, false));
                 return;
             }
@@ -315,6 +325,7 @@ impl IoChannel for LazyIoChannel {
             StripesFetchStatus::Pending => {}
             StripesFetchStatus::Failed { stripe_id } => {
                 error!("Received a write request for a failed stripe: {stripe_id}");
+                self.request_failed_stripe_retry(stripe_id);
                 self.finished_requests.push((id, false));
                 return;
             }

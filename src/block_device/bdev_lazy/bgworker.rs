@@ -175,16 +175,20 @@ mod tests {
         .expect("a lazy task should support a null source device");
     }
 
-    #[test]
-    fn bg_worker_marks_failed_stripes_with_flaky_source() {
-        let stripe_sector_count_shift = 11;
-        let stripe_sector_count = 1u64 << stripe_sector_count_shift;
+    fn fetch_stripe_0_from_source_failing(
+        failures: usize,
+    ) -> (
+        BgWorker,
+        std::sync::mpsc::Sender<BgWorkerRequest>,
+        SharedMetadataState,
+    ) {
+        let stripe_sector_count = 1u64 << 11;
         let source_dev = TestBlockDevice::new(1024 * 1024);
         let base_source =
             stripe_source::BlockDeviceStripeSource::new(source_dev.clone(), stripe_sector_count)
                 .unwrap();
         let flaky_source =
-            stripe_source::FlakyStripeSource::new(Box::new(base_source), vec![(0, 11)]);
+            stripe_source::FlakyStripeSource::new(Box::new(base_source), vec![(0, failures)]);
 
         let (mut bg_worker, sender, metadata_state) =
             build_bg_worker_with_source(Box::new(flaky_source));
@@ -195,12 +199,33 @@ mod tests {
             })
             .unwrap();
         bg_worker.receive_requests(false);
+        (bg_worker, sender, metadata_state)
+    }
+
+    #[test]
+    fn bg_worker_marks_failed_stripes_with_flaky_source() {
+        let (mut bg_worker, _sender, metadata_state) = fetch_stripe_0_from_source_failing(1000);
 
         for _ in 0..100 {
             bg_worker.update();
         }
 
         assert!(metadata_state.is_stripe_failed(0));
+    }
+
+    #[test]
+    fn a_failed_stripe_is_fetched_once_the_source_recovers() {
+        let (mut bg_worker, _sender, metadata_state) = fetch_stripe_0_from_source_failing(11);
+
+        let mut was_failed = false;
+        for _ in 0..200 {
+            bg_worker.update();
+            was_failed |= metadata_state.is_stripe_failed(0);
+        }
+
+        assert!(was_failed);
+        assert!(metadata_state.stripe_fetched(0));
+        assert_eq!(metadata_state.fetched_stripes(), 1);
     }
 
     #[test]

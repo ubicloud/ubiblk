@@ -304,20 +304,30 @@ class Cases(Suite):
             self.notok(name, "archive failed")
             return
         self.truncate_stripe_bodies(prefix)
+        downloads = StripeDownloads(self, prefix)
+
+        def all_given_up(_):
+            downloads.collect()
+            return dev.log_text().count(GAVE_UP) >= STRIPE_COUNT
+
         with self.lazy_device(prefix) as dev:
             try:
-                stripes = dev.wait_for(
-                    lambda _: dev.log_text().count(GAVE_UP) == STRIPE_COUNT, timeout=120)
+                stripes = dev.wait_for(all_given_up, timeout=120)
             finally:
                 self.clear_rules()
+            downloads.collect()
             log = dev.log_text()
+            gets = downloads.counts()
+            gave_up = [log.count(f"Stripe {i} {GAVE_UP}") for i in range(STRIPE_COUNT)]
             if stripes["fetched"] != 0 or stripes["source"] != STRIPE_COUNT:
                 self.notok(name, f"unexpected stripe counts: {stripes}")
+            elif gets != [4] * STRIPE_COUNT:
+                self.notok(name, f"expected 4 GETs of each of {STRIPE_COUNT} stripes, got {gets}")
+            elif gave_up != [1] * STRIPE_COUNT:
+                self.notok(name, f"expected each stripe to be given up on once, got {gave_up}")
             elif not all(f"in {delay}, attempt {attempt}" in log
                          for attempt, delay in enumerate(("200ms", "400ms", "800ms"), 1)):
                 self.notok(name, "the retries didn't wait 200, 400 and 800 ms")
-            elif "attempt 4" in log:
-                self.notok(name, "a stripe was retried more than 3 times")
             else:
                 self.ok(name)
 
@@ -392,6 +402,27 @@ class Cases(Suite):
         case_lazy_fetch_gives_up_after_max_retries,
         case_lazy_fetch_honors_retry_settings,
     ]
+
+
+class StripeDownloads:
+    """The GETs of an archive's stripe objects, as r2proxy saw them."""
+
+    def __init__(self, cases, prefix):
+        self.cases = cases
+        self.key_prefix = f"{prefix}/data/"
+        self.seen = {}  # object key -> {request time}
+
+    def collect(self):
+        """Remember the GETs r2proxy lists now. It only lists its latest 200
+        requests, so call this often while requests are being made."""
+        recent = http("GET", f"{self.cases.admin}/api/recent", token=self.cases.token)
+        for request in json.loads(recent):
+            if request["op"] == "GetObject" and request["key"].startswith(self.key_prefix):
+                self.seen.setdefault(request["key"], set()).add(request["time"])
+
+    def counts(self):
+        """How many times each stripe object was requested, in no order."""
+        return [len(times) for times in self.seen.values()]
 
 
 class LazyDevice:

@@ -71,6 +71,8 @@ num_queues = 4
 queue_size = 128
 seg_size_max = 65536
 seg_count_max = 4
+max_large_request_size = 33554432
+max_large_requests_per_queue = 1
 physical_block_size = 4096
 min_io_size = 4096
 opt_io_size = 4096
@@ -93,6 +95,8 @@ max_delay_ms = 60000
 | `queue_size` | integer | 64 | power of 2, max 65536 | Queue depth |
 | `seg_size_max` | integer | 65536 | 1–1048576 | Max I/O segment size (bytes) |
 | `seg_count_max` | integer | 4 | 1–256 | Max segments per I/O |
+| `max_large_request_size` | integer | 33554432 | 0–1073741824 | Largest vhost request accepted above `seg_count_max * seg_size_max` (bytes); see [Request size](#request-size) |
+| `max_large_requests_per_queue` | integer | 1 | 0–8 | How many such requests a vhost queue serves at a time |
 | `physical_block_size` | integer | 4096 | power of 2, 512–`min_io_size` | Advertised physical block size (bytes) |
 | `min_io_size` | integer | 4096 | power of 2, `physical_block_size`–16777216 | Advertised minimum efficient I/O size (bytes) |
 | `opt_io_size` | integer | 4096 | power of 2, `min_io_size`–2147483648 | Advertised optimal sustained I/O size (bytes) |
@@ -121,6 +125,20 @@ kernel. They do not resize or coalesce requests and do not change ubiblk's
 512-byte metadata updates. Existing configurations that omit these fields use
 the new defaults: vhost-user now advertises 4 KiB physical, minimum, and optimal
 sizes instead of 512 bytes; ublk's defaults remain 4 KiB.
+
+### Request size
+
+The vhost-user backend allocates its request buffers at startup: one of
+`seg_count_max * seg_size_max` bytes per queue entry, which covers every
+request from drivers that negotiate `seg_max` and `size_max`, such as Linux,
+and `max_large_requests_per_queue` of `max_large_request_size` bytes per
+queue for larger requests. UEFI firmware (edk2) does not negotiate those
+limits and sends single reads of several MiB while booting, one at a time.
+
+A request above the segment limits fails with an I/O error if it is longer
+than `max_large_request_size` or if `max_large_requests_per_queue` such
+requests are already in flight on its queue. Setting either to `0` rejects
+every request above the segment limits.
 
 ### `[tuning.fetch_retry]`
 

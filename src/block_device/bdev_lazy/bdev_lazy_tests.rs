@@ -31,6 +31,7 @@ mod tests {
         target_mem: Arc<RwLock<Vec<u8>>>,
         target_metrics: Arc<RwLock<TestDeviceMetrics>>,
         metadata_fail_next: Arc<AtomicBool>,
+        target_fail_submit: Arc<AtomicBool>,
         image_metrics: Option<Arc<RwLock<TestDeviceMetrics>>>,
     }
 
@@ -48,6 +49,7 @@ mod tests {
         let target_dev = TestBlockDevice::new(size);
         let target_mem = target_dev.mem.clone();
         let target_metrics = target_dev.metrics.clone();
+        let target_fail_submit = target_dev.fail_submit.clone();
 
         let metadata_dev = TestBlockDevice::new(METADATA_SIZE);
         let metadata_fail_next = metadata_dev.fail_next.clone();
@@ -110,6 +112,7 @@ mod tests {
                 target_mem,
                 target_metrics,
                 metadata_fail_next,
+                target_fail_submit,
                 image_metrics: Some(image_metrics),
             }
         } else {
@@ -156,6 +159,7 @@ mod tests {
                 target_mem,
                 target_metrics,
                 metadata_fail_next,
+                target_fail_submit,
                 image_metrics: None,
             }
         }
@@ -190,7 +194,7 @@ mod tests {
         let buf = shared_buffer(sectors as usize * SECTOR_SIZE);
         buf.borrow_mut().as_mut_slice().fill(0x5a);
         chan.add_write(sector, sectors as u32, buf, id);
-        chan.submit().unwrap();
+        chan.submit();
     }
 
     fn image_reads(env: &TestEnv) -> usize {
@@ -258,7 +262,7 @@ mod tests {
         let mut writer = env.lazy.create_channel().unwrap();
         let read_buf = shared_buffer(SECTOR_SIZE);
         reader.add_read(0, 1, read_buf.clone(), 1);
-        reader.submit().unwrap();
+        reader.submit();
         write_pattern(&mut writer, 0, STRIPE_SECTORS, 2);
         // The read's fetch request is queued first, so the stripe is fetched
         // and the read sees the source data instead of the target's zeroes.
@@ -299,7 +303,7 @@ mod tests {
 
         let read_buf: SharedBuffer = shared_buffer(SECTOR_SIZE);
         chan.add_read(0, 1, read_buf.clone(), 1);
-        chan.submit().unwrap();
+        chan.submit();
         let results = drive(&env.bgworker, &mut chan);
         assert_eq!(results, vec![(1, true)]);
         assert_eq!(
@@ -318,7 +322,7 @@ mod tests {
         let write_buf: SharedBuffer = shared_buffer(SECTOR_SIZE);
         write_buf.borrow_mut().as_mut_slice()[..write_data.len()].copy_from_slice(write_data);
         chan.add_write(env.stripe_sectors, 1, write_buf.clone(), 2);
-        chan.submit().unwrap();
+        chan.submit();
         let results = drive(&env.bgworker, &mut chan);
         assert_eq!(results, vec![(2, true)]);
         let start = env.stripe_sectors as usize * SECTOR_SIZE;
@@ -329,7 +333,7 @@ mod tests {
 
         let flush_id = 3;
         chan.add_flush(flush_id);
-        chan.submit().unwrap();
+        chan.submit();
         let results = drive(&env.bgworker, &mut chan);
         assert_eq!(results, vec![(flush_id, true)]);
     }
@@ -347,7 +351,7 @@ mod tests {
 
         let read_buf: SharedBuffer = shared_buffer(SECTOR_SIZE);
         chan.add_read(0, 1, read_buf.clone(), 1);
-        chan.submit().unwrap();
+        chan.submit();
         let results = drive(&env.bgworker, &mut chan);
         assert_eq!(results, vec![(1, true)]);
         assert_eq!(
@@ -366,7 +370,7 @@ mod tests {
         let write_buf: SharedBuffer = shared_buffer(SECTOR_SIZE);
         write_buf.borrow_mut().as_mut_slice()[..write_data.len()].copy_from_slice(write_data);
         chan.add_write(env.stripe_sectors, 1, write_buf.clone(), 2);
-        chan.submit().unwrap();
+        chan.submit();
         let results = drive(&env.bgworker, &mut chan);
         assert_eq!(results, vec![(2, true)]);
         let start = env.stripe_sectors as usize * SECTOR_SIZE;
@@ -379,7 +383,7 @@ mod tests {
         let write_data = b"second_write";
         write_buf.borrow_mut().as_mut_slice()[..write_data.len()].copy_from_slice(write_data);
         chan.add_write(env.stripe_sectors, 1, write_buf.clone(), 3);
-        chan.submit().unwrap();
+        chan.submit();
         let results = drive(&env.bgworker, &mut chan);
         assert_eq!(results, vec![(3, true)]);
         let start = env.stripe_sectors as usize * SECTOR_SIZE;
@@ -390,7 +394,7 @@ mod tests {
 
         let flush_id = 3;
         chan.add_flush(flush_id);
-        chan.submit().unwrap();
+        chan.submit();
         let results = drive(&env.bgworker, &mut chan);
         assert_eq!(results, vec![(flush_id, true)]);
     }
@@ -406,7 +410,7 @@ mod tests {
         let read_buf: SharedBuffer = shared_buffer(SECTOR_SIZE * 4);
         for id in 1..=2 {
             chan.add_read(STRIPE_SECTORS - 2, 4, read_buf.clone(), id);
-            chan.submit().unwrap();
+            chan.submit();
             assert_eq!(drive(&env.bgworker, &mut chan), vec![(id, true)]);
         }
 
@@ -432,7 +436,7 @@ mod tests {
         let buf = shared_buffer(sectors as usize * SECTOR_SIZE);
         buf.borrow_mut().as_mut_slice().fill(0xFF);
         chan.add_read(0, sectors as u32, buf.clone(), 2);
-        chan.submit().unwrap();
+        chan.submit();
         assert_eq!(drive(&env.bgworker, &mut chan), vec![(2, true)]);
 
         let stripe = STRIPE_SECTORS as usize * SECTOR_SIZE;
@@ -457,7 +461,7 @@ mod tests {
         let write_buf: SharedBuffer = shared_buffer(SECTOR_SIZE);
         write_buf.borrow_mut().as_mut_slice()[..write_data.len()].copy_from_slice(write_data);
         chan.add_write(env.stripe_sectors, 1, write_buf.clone(), 1);
-        chan.submit().unwrap();
+        chan.submit();
         let results = drive(&env.bgworker, &mut chan);
         assert_eq!(results, vec![(1, true)]);
         let start = env.stripe_sectors as usize * SECTOR_SIZE;
@@ -471,7 +475,7 @@ mod tests {
 
         let flush_id = 2;
         chan.add_flush(flush_id);
-        chan.submit().unwrap();
+        chan.submit();
         let results = drive(&env.bgworker, &mut chan);
         assert_eq!(results, vec![(flush_id, true)]);
     }
@@ -486,7 +490,7 @@ mod tests {
         let write_buf: SharedBuffer = shared_buffer(SECTOR_SIZE);
         write_buf.borrow_mut().as_mut_slice()[..write_data.len()].copy_from_slice(write_data);
         chan.add_write(env.stripe_sectors, 1, write_buf.clone(), 1);
-        chan.submit().unwrap();
+        chan.submit();
         let results = drive(&env.bgworker, &mut chan);
         assert_eq!(results, vec![(1, true)]);
         let start = env.stripe_sectors as usize * SECTOR_SIZE;
@@ -500,7 +504,7 @@ mod tests {
 
         let flush_id = 2;
         chan.add_flush(flush_id);
-        chan.submit().unwrap();
+        chan.submit();
         let results = drive(&env.bgworker, &mut chan);
         assert_eq!(results, vec![(flush_id, true)]);
     }
@@ -514,7 +518,7 @@ mod tests {
 
         let read_buf: SharedBuffer = shared_buffer(SECTOR_SIZE);
         chan.add_read(0, 1, read_buf.clone(), 1);
-        chan.submit().unwrap();
+        chan.submit();
         let results = drive(&env.bgworker, &mut chan);
 
         assert_eq!(results, vec![(1, false)]);
@@ -523,7 +527,7 @@ mod tests {
         let write_buf: SharedBuffer = shared_buffer(SECTOR_SIZE);
         write_buf.borrow_mut().as_mut_slice()[..write_data.len()].copy_from_slice(write_data);
         chan.add_write(0, 1, write_buf.clone(), 2);
-        chan.submit().unwrap();
+        chan.submit();
         let results = drive(&env.bgworker, &mut chan);
 
         assert_eq!(results, vec![(2, false)]);
@@ -544,7 +548,7 @@ mod tests {
             shared_buffer(sectors as usize * SECTOR_SIZE),
             1,
         );
-        chan.submit().unwrap();
+        chan.submit();
         assert_eq!(drive(&env.bgworker, &mut chan), vec![(1, false)]);
     }
 
@@ -559,7 +563,7 @@ mod tests {
 
         let read_buf: SharedBuffer = shared_buffer(SECTOR_SIZE);
         chan.add_read(0, 1, read_buf.clone(), 1);
-        chan.submit().unwrap();
+        chan.submit();
 
         let results = drive(&env.bgworker, &mut chan);
         assert_eq!(results, vec![(1, true)]);
@@ -577,7 +581,7 @@ mod tests {
 
         let read_buf: SharedBuffer = shared_buffer(SECTOR_SIZE);
         chan.add_read(0, 1, read_buf, 1);
-        chan.submit().unwrap();
+        chan.submit();
         let results = chan.poll();
 
         assert_eq!(results, vec![(1, false)]);
@@ -591,7 +595,7 @@ mod tests {
 
         let write_buf: SharedBuffer = shared_buffer(SECTOR_SIZE);
         chan.add_write(0, 1, write_buf, 1);
-        chan.submit().unwrap();
+        chan.submit();
         let results = chan.poll();
         assert_eq!(results, vec![(1, false)]);
     }
@@ -611,7 +615,7 @@ mod tests {
 
         let write_buf: SharedBuffer = shared_buffer(SECTOR_SIZE);
         chan.add_write(0, 1, write_buf, 1);
-        chan.submit().unwrap();
+        chan.submit();
         let results = chan.poll();
 
         assert_eq!(results, vec![(1, false)]);
@@ -669,7 +673,7 @@ mod tests {
         // Crosses the end of the image.
         buf.borrow_mut().as_mut_slice().fill(0xFF);
         chan.add_read(16, 8, buf.clone(), 1);
-        chan.submit().unwrap();
+        chan.submit();
         assert_eq!(chan.poll(), vec![(1, true)]);
         let mut expected = vec![0xAB; 512];
         expected.extend(vec![0; 4096 - 512]);
@@ -678,9 +682,36 @@ mod tests {
         // Wholly past it.
         buf.borrow_mut().as_mut_slice().fill(0xFF);
         chan.add_read(24, 8, buf.clone(), 2);
-        chan.submit().unwrap();
+        chan.submit();
         assert_eq!(chan.poll(), vec![(2, true)]);
         assert_eq!(buf.borrow().as_slice(), &[0; 4096]);
         assert_eq!(image_metrics.read().unwrap().reads, 1);
+    }
+
+    #[test]
+    fn queued_request_completes_after_failed_submit() {
+        let env = setup_env(false, false, b"data");
+        let mut chan = env.lazy.create_channel().unwrap();
+
+        let buf = shared_buffer(SECTOR_SIZE);
+        chan.add_read(0, 1, buf.clone(), 1);
+        chan.submit();
+        for _ in 0..1000 {
+            let mut f = env.bgworker.borrow_mut();
+            f.receive_requests(false);
+            f.update();
+            if env.metadata_state.stripe_fetched(0) {
+                break;
+            }
+        }
+        assert!(env.metadata_state.stripe_fetched(0));
+
+        // The read is queued behind the fetch, and its submit to the target
+        // fails. It must not be reported as failed while the read may still
+        // run into its buffer.
+        env.target_fail_submit.store(true, Ordering::SeqCst);
+        let results = drive(&env.bgworker, &mut chan);
+        assert_eq!(results, vec![(1, true)]);
+        assert_eq!(&buf.borrow().as_slice()[..4], b"data");
     }
 }

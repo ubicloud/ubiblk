@@ -100,7 +100,7 @@ pub fn read_metadata_bytes(bdev: &dyn BlockDevice) -> Result<SharedBuffer> {
     let buf = shared_buffer(byte_len);
 
     io_channel.add_read(0, sector_count_u32, buf.clone(), 0);
-    io_channel.submit()?;
+    io_channel.submit();
     wait_for_completion(io_channel.as_mut(), 0, Duration::from_secs(30))?;
     Ok(buf)
 }

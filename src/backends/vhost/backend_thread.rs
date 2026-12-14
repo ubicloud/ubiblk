@@ -466,9 +466,7 @@ impl UbiBlkBackendThread {
             }
             busy = true;
         }
-        self.io_channel.submit().unwrap_or_else(|e| {
-            error!("failed to submit io channel: {e:?}");
-        });
+        self.io_channel.submit();
         self.poll_io(vring);
         busy = busy || self.io_channel.busy();
 

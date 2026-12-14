@@ -59,7 +59,8 @@ impl StripeSource for BlockDeviceStripeSource {
             stripe_id,
         );
 
-        self.channel.submit()
+        self.channel.submit();
+        Ok(())
     }
 
     fn poll(&mut self) -> Vec<(usize, bool)> {

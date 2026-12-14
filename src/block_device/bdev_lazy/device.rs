@@ -159,8 +159,6 @@ impl LazyIoChannel {
     }
 
     fn process_queued_rw_requests(&mut self) {
-        let mut added_requests = Vec::new();
-
         while let Some(front) = self.queued_rw_requests.front() {
             match self.request_stripes_fetch_status(front) {
                 StripesFetchStatus::Complete => {}
@@ -204,22 +202,9 @@ impl LazyIoChannel {
                     );
                 }
             }
-
-            added_requests.push(request.id);
         }
 
-        if !added_requests.is_empty() {
-            if let Err(e) = self.base.submit() {
-                error!(
-                    "Failed to submit {} queued requests: {}",
-                    added_requests.len(),
-                    e
-                );
-                for id in added_requests {
-                    self.finished_requests.push((id, false));
-                }
-            }
-        }
+        self.base.submit();
     }
 }
 
@@ -347,11 +332,11 @@ impl IoChannel for LazyIoChannel {
         self.base.add_flush(id);
     }
 
-    fn submit(&mut self) -> Result<()> {
+    fn submit(&mut self) {
         if let Some(image) = &mut self.image {
-            image.channel.submit()?;
+            image.channel.submit();
         }
-        self.base.submit()
+        self.base.submit();
     }
 
     fn poll(&mut self) -> Vec<(usize, bool)> {

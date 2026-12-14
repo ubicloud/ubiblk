@@ -50,11 +50,11 @@ impl UbiMetadata {
         );
 
         ch.add_write(0, sector_count, buf.clone(), METADATA_WRITE_ID);
-        ch.submit()?;
+        ch.submit();
         wait_for_completion(ch.as_mut(), METADATA_WRITE_ID, timeout)?;
 
         ch.add_flush(METADATA_FLUSH_ID);
-        ch.submit()?;
+        ch.submit();
         wait_for_completion(ch.as_mut(), METADATA_FLUSH_ID, timeout)?;
 
         info!("Metadata device initialized successfully");

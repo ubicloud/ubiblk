@@ -22,7 +22,7 @@ impl UbiMetadata {
         })?;
 
         io_channel.add_read(0, sector_count_u32, buf.clone(), 0);
-        io_channel.submit()?;
+        io_channel.submit();
 
         wait_for_completion(io_channel.as_mut(), 0, std::time::Duration::from_secs(30))?;
 

@@ -15,6 +15,7 @@ struct TestIoChannel {
     fail_next: Arc<AtomicBool>,
     fail_submit: Arc<AtomicBool>,
     finished_requests: Vec<(usize, bool)>,
+    submit_failed: bool,
     metrics: Arc<RwLock<TestDeviceMetrics>>,
 }
 
@@ -80,20 +81,19 @@ impl IoChannel for TestIoChannel {
         self.metrics.write().unwrap().flushes += 1;
     }
 
-    fn submit(&mut self) -> Result<()> {
-        if self
+    fn submit(&mut self) {
+        self.submit_failed = self
             .fail_submit
-            .swap(false, std::sync::atomic::Ordering::SeqCst)
-        {
-            self.finished_requests.clear();
-            return Err(crate::ubiblk_error!(IoError {
-                source: std::io::Error::other("injected submit failure"),
-            }));
-        }
-        Ok(())
+            .swap(false, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn poll(&mut self) -> Vec<(usize, bool)> {
+        if self.submit_failed {
+            self.submit();
+        }
+        if self.submit_failed {
+            return vec![];
+        }
         std::mem::take(&mut self.finished_requests)
     }
 
@@ -165,6 +165,7 @@ impl BlockDevice for TestBlockDevice {
         Ok(Box::new(TestIoChannel {
             mem: self.mem.clone(),
             finished_requests: Vec::new(),
+            submit_failed: false,
             metrics: self.metrics.clone(),
             fail_next: self.fail_next.clone(),
             fail_submit: self.fail_submit.clone(),
@@ -196,6 +197,22 @@ mod tests {
     use super::*;
 
     #[test]
+    // A failed submit keeps its requests, and poll retries it.
+    fn test_failed_submit_is_retried_by_poll() {
+        let device = TestBlockDevice::new(SECTOR_SIZE as u64);
+        let mut channel = device.create_channel().unwrap();
+        device
+            .fail_submit
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        channel.add_read(0, 1, shared_buffer(SECTOR_SIZE), 1);
+        channel.submit();
+        assert!(channel.busy());
+        assert_eq!(channel.poll(), vec![(1, true)]);
+        assert!(!channel.busy());
+    }
+
+    #[test]
     // Validate that a basic read operation succeeds on a new channel.
     fn test_io_channel() {
         let device = TestBlockDevice::new(1024 * 1024);
@@ -203,7 +220,7 @@ mod tests {
 
         let buf: SharedBuffer = shared_buffer(SECTOR_SIZE);
         channel.add_read(0, 1, buf.clone(), 1);
-        channel.submit().unwrap();
+        channel.submit();
         let results = channel.poll();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].0, 1);
@@ -224,14 +241,14 @@ mod tests {
             .copy_from_slice(&pattern);
         channel.add_write(0, 1, write_buf.clone(), 1);
         channel.add_flush(2);
-        channel.submit().unwrap();
+        channel.submit();
         let mut results = channel.poll();
         results.sort_by_key(|x| x.0);
         assert_eq!(results, vec![(1, true), (2, true)]);
 
         let read_buf: SharedBuffer = shared_buffer(SECTOR_SIZE);
         channel.add_read(0, 1, read_buf.clone(), 3);
-        channel.submit().unwrap();
+        channel.submit();
         let results = channel.poll();
         assert_eq!(results, vec![(3, true)]);
         assert_eq!(read_buf.borrow().as_slice(), pattern.as_slice());
@@ -253,7 +270,7 @@ mod tests {
         let buf: SharedBuffer = shared_buffer(SECTOR_SIZE);
         channel.add_read(1, 1, buf.clone(), 1);
         channel.add_write(1, 1, buf.clone(), 2);
-        channel.submit().unwrap();
+        channel.submit();
         let mut results = channel.poll();
         results.sort_by_key(|x| x.0);
         assert_eq!(results, vec![(1, false), (2, false)]);

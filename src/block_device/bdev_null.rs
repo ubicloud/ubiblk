@@ -51,9 +51,7 @@ impl IoChannel for NullIoChannel {
         self.complete_success(id);
     }
 
-    fn submit(&mut self) -> Result<()> {
-        Ok(())
-    }
+    fn submit(&mut self) {}
 
     fn poll(&mut self) -> Vec<(usize, bool)> {
         std::mem::take(&mut self.finished_requests)
@@ -112,7 +110,7 @@ mod tests {
         chan.add_write(20, 2, buf.clone(), 2);
         chan.add_flush(3);
         assert!(chan.busy());
-        chan.submit().unwrap();
+        chan.submit();
         assert!(chan.busy());
 
         let mut results = chan.poll();

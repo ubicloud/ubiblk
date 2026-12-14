@@ -165,7 +165,7 @@ impl StripeServerSession {
         let buffer = shared_buffer(stripe_len_bytes);
         self.stripe_channel
             .add_read(offset, sectors, buffer.clone(), 0);
-        self.stripe_channel.submit()?;
+        self.stripe_channel.submit();
         wait_for_completion(
             self.stripe_channel.as_mut(),
             0,

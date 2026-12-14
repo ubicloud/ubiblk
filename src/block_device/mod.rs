@@ -17,7 +17,11 @@ pub trait IoChannel: Send {
     fn add_read(&mut self, sector_offset: u64, sector_count: u32, buf: SharedBuffer, id: usize);
     fn add_write(&mut self, sector_offset: u64, sector_count: u32, buf: SharedBuffer, id: usize);
     fn add_flush(&mut self, id: usize);
-    fn submit(&mut self) -> Result<()>;
+    /// Hands the added requests to the device. Submitting cannot fail: a
+    /// request the device could not take stays in the channel, and `poll`
+    /// submits it again. Every added request gets one completion from
+    /// `poll`, and its buffer must be kept until then.
+    fn submit(&mut self);
 
     fn poll(&mut self) -> Vec<(usize, bool)>;
     fn busy(&self) -> bool;

@@ -87,9 +87,7 @@ impl IoChannel for SyncIoChannel {
         self.finished_requests.push((id, true));
     }
 
-    fn submit(&mut self) -> Result<()> {
-        Ok(())
-    }
+    fn submit(&mut self) {}
 
     fn poll(&mut self) -> Vec<(usize, bool)> {
         std::mem::take(&mut self.finished_requests)
@@ -202,14 +200,14 @@ mod tests {
             .as_mut_slice()
             .copy_from_slice(&pattern);
         chan.add_write(0, 1, write_buf.clone(), 1);
-        chan.submit()?;
+        chan.submit();
         let result = chan.poll();
         assert_eq!(result, vec![(1, true)]);
 
         // Read it back
         let read_buf = shared_buffer(SECTOR_SIZE);
         chan.add_read(0, 1, read_buf.clone(), 2);
-        chan.submit()?;
+        chan.submit();
         let result = chan.poll();
         assert_eq!(result, vec![(2, true)]);
         assert_eq!(read_buf.borrow().as_slice(), pattern.as_slice());
@@ -235,7 +233,7 @@ mod tests {
             .as_mut_slice()
             .copy_from_slice(&pattern);
         chan.add_write(0, 1, write_buf.clone(), 1);
-        chan.submit()?;
+        chan.submit();
         let result = chan.poll();
         assert_eq!(result, vec![(1, false)]);
 
@@ -273,13 +271,13 @@ mod tests {
 
         let read_buf = shared_buffer(SECTOR_SIZE);
         chan.add_read(1, 1, read_buf.clone(), 1);
-        chan.submit()?;
+        chan.submit();
         assert_eq!(chan.poll(), vec![(1, false)]);
 
         let mut ro_chan = SyncIoChannel::new(path, true, false, false)?;
         let write_buf: SharedBuffer = shared_buffer(SECTOR_SIZE);
         ro_chan.add_write(0, 1, write_buf.clone(), 2);
-        ro_chan.submit()?;
+        ro_chan.submit();
         assert_eq!(ro_chan.poll(), vec![(2, false)]);
         Ok(())
     }
@@ -296,10 +294,10 @@ mod tests {
         };
         let buf: SharedBuffer = shared_buffer(SECTOR_SIZE);
         chan.add_read(0, 1, buf.clone(), 1);
-        chan.submit()?;
+        chan.submit();
         assert_eq!(chan.poll(), vec![(1, false)]);
         chan.add_write(0, 1, buf.clone(), 2);
-        chan.submit()?;
+        chan.submit();
         assert_eq!(chan.poll(), vec![(2, false)]);
         Ok(())
     }
@@ -312,12 +310,12 @@ mod tests {
         let mut chan = SyncIoChannel::new(path, false, false, false)?;
         assert!(!chan.busy());
         chan.add_flush(1);
-        chan.submit()?;
+        chan.submit();
         assert_eq!(chan.poll(), vec![(1, true)]);
 
         if let Ok(mut err_chan) = SyncIoChannel::new(Path::new("/dev/full"), false, false, false) {
             err_chan.add_flush(2);
-            err_chan.submit()?;
+            err_chan.submit();
             assert_eq!(err_chan.poll(), vec![(2, false)]);
         }
         Ok(())
@@ -354,13 +352,13 @@ mod tests {
             .as_mut_slice()
             .copy_from_slice(&pattern);
         chan.add_write(0, sectors, write_buf.clone(), 1);
-        chan.submit()?;
+        chan.submit();
         let result = chan.poll();
         assert_eq!(result, vec![(1, true)]);
 
         let read_buf = shared_buffer(sectors as usize * SECTOR_SIZE);
         chan.add_read(0, sectors, read_buf.clone(), 2);
-        chan.submit()?;
+        chan.submit();
         let result = chan.poll();
         assert_eq!(result, vec![(2, true)]);
         assert_eq!(read_buf.borrow().as_slice(), pattern.as_slice());
@@ -380,7 +378,7 @@ mod tests {
         let mut chan = device.create_channel()?;
 
         chan.add_flush(1);
-        chan.submit()?;
+        chan.submit();
         let result = chan.poll();
         assert_eq!(result, vec![(1, true)]);
         Ok(())
@@ -405,16 +403,16 @@ mod tests {
             .as_mut_slice()
             .copy_from_slice(&pattern);
         chan_clone.add_write(0, sectors, write_buf.clone(), 1);
-        chan_clone.submit()?;
+        chan_clone.submit();
         assert_eq!(chan_clone.poll(), vec![(1, true)]);
         chan_clone.add_flush(0);
-        chan_clone.submit()?;
+        chan_clone.submit();
         assert_eq!(chan_clone.poll(), vec![(0, true)]);
 
         let mut chan = device.create_channel()?;
         let read_buf = shared_buffer(sectors as usize * SECTOR_SIZE);
         chan.add_read(0, sectors, read_buf.clone(), 2);
-        chan.submit()?;
+        chan.submit();
         assert_eq!(chan.poll(), vec![(2, true)]);
         assert_eq!(read_buf.borrow().as_slice(), pattern.as_slice());
         Ok(())

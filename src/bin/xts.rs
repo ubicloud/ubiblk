@@ -107,7 +107,7 @@ fn decode(args: &Args, key1: Vec<u8>, key2: Vec<u8>) -> Result<()> {
         let buffer = shared_buffer(chunk_bytes);
 
         channel.add_read(current_sector, chunk_sectors, buffer.clone(), request_id);
-        channel.submit()?;
+        channel.submit();
 
         wait_for_completion(channel.as_mut(), request_id, Duration::from_secs(30))?;
 
@@ -195,7 +195,7 @@ fn encode(args: &Args, key1: Vec<u8>, key2: Vec<u8>) -> Result<()> {
         }
 
         channel.add_write(current_sector, chunk_sectors, buffer.clone(), request_id);
-        channel.submit()?;
+        channel.submit();
 
         wait_for_completion(channel.as_mut(), request_id, Duration::from_secs(30))?;
 

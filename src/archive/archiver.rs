@@ -199,7 +199,7 @@ impl StripeArchiver {
             // Pooled buffers come back with the last stripe's bytes in them.
             buffer.borrow_mut().as_mut_slice()[sectors as usize * STRIPE_SECTOR_SIZE..].fill(0);
             self.io_channel.add_read(offset, sectors, buffer, stripe_id);
-            self.io_channel.submit()?;
+            self.io_channel.submit();
         } else {
             debug!("Fetching stripe {} from image", stripe_id,);
             self.stripe_source.request(stripe_id, buffer)?;

@@ -992,7 +992,7 @@ source.inline = "test-credentials"
                 id,
             );
         }
-        chan.submit().unwrap();
+        chan.submit();
         let mut results = Vec::new();
         while results.len() < reads {
             results.extend(chan.poll());
@@ -1107,7 +1107,7 @@ source.inline = "test-credentials"
         let sector = ((2 * stripe_size - sector_size) / SECTOR_SIZE) as u64;
         let buf = shared_buffer(sector_size);
         channel.add_read(sector, sectors, buf.clone(), 1);
-        channel.submit().unwrap();
+        channel.submit();
         wait_for_completion(channel.as_mut(), 1, timeout).unwrap();
         assert_eq!(
             buf.borrow().as_slice(),
@@ -1118,10 +1118,10 @@ source.inline = "test-credentials"
         let buf = shared_buffer(2 * sector_size);
         buf.borrow_mut().as_mut_slice().fill(0x5a);
         channel.add_write(sector, 2 * sectors, buf.clone(), 2);
-        channel.submit().unwrap();
+        channel.submit();
         wait_for_completion(channel.as_mut(), 2, timeout).unwrap();
         channel.add_flush(3);
-        channel.submit().unwrap();
+        channel.submit();
         wait_for_completion(channel.as_mut(), 3, timeout).unwrap();
         drop(channel);
         drop(env);

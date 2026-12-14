@@ -73,6 +73,20 @@ impl UringIoChannel {
 // therefore rests on the caller's request-slot lifecycle (a slot is not reused
 // until its completion), not on `AtomicRefCell`; the `Send`/`Sync` on
 // `SharedBuffer` does not make concurrent access during this window sound.
+impl UringIoChannel {
+    /// SQEs that io_uring_enter did not consume stay in the ring, counted as
+    /// pending, until a later call enters them.
+    fn enter(&mut self) -> std::io::Result<()> {
+        if self.pending == 0 {
+            return Ok(());
+        }
+        let submitted = self.ring.submit()? as u64;
+        self.submissions += submitted;
+        self.pending -= submitted;
+        Ok(())
+    }
+}
+
 impl IoChannel for UringIoChannel {
     fn add_read(&mut self, sector_offset: u64, sector_count: u32, buf: SharedBuffer, id: usize) {
         let mut buf = buf.borrow_mut();
@@ -126,17 +140,10 @@ impl IoChannel for UringIoChannel {
         self.pending += 1;
     }
 
-    fn submit(&mut self) -> Result<()> {
-        if self.pending == 0 {
-            return Ok(());
+    fn submit(&mut self) {
+        if let Err(e) = self.enter() {
+            error!("Failed to submit IO requests, will retry: {e}");
         }
-        self.submissions += self.pending;
-        self.pending = 0;
-        if let Err(e) = self.ring.submit() {
-            error!("Failed to submit IO request: {e}");
-            return Err(crate::ubiblk_error!(IoError { source: e }));
-        }
-        Ok(())
     }
 
     fn poll(&mut self) -> Vec<(usize, bool)> {
@@ -172,6 +179,7 @@ impl IoChannel for UringIoChannel {
                 None => break,
             }
         }
+        let _ = self.enter();
         finished_requests
     }
 
@@ -312,14 +320,14 @@ mod tests {
             .as_mut_slice()
             .copy_from_slice(&pattern);
         chan.add_write(0, 1, write_buf.clone(), 1);
-        chan.submit()?;
+        chan.submit();
         let result = spin_until_complete(&mut chan);
         assert_eq!(result, vec![(1, true)]);
 
         // Read it back
         let read_buf = shared_buffer(SECTOR_SIZE);
         chan.add_read(0, 1, read_buf.clone(), 2);
-        chan.submit()?;
+        chan.submit();
         let result = spin_until_complete(&mut chan);
         assert_eq!(result, vec![(2, true)]);
         assert_eq!(read_buf.borrow().as_slice(), pattern.as_slice());
@@ -340,7 +348,7 @@ mod tests {
         // Read sector 0
         let read_buf = shared_buffer(SECTOR_SIZE);
         chan.add_read(0, 1, read_buf.clone(), 2);
-        chan.submit()?;
+        chan.submit();
         let result = spin_until_complete(&mut chan);
         assert_eq!(result, vec![(2, true)]);
 
@@ -348,7 +356,7 @@ mod tests {
         let write_buf = shared_buffer(SECTOR_SIZE);
         write_buf.borrow_mut().as_mut_slice().fill(0xABu8);
         chan.add_write(0, 1, write_buf.clone(), 1);
-        chan.submit()?;
+        chan.submit();
         let result = spin_until_complete(&mut chan);
         assert_eq!(result, vec![(1, false)]);
 
@@ -366,7 +374,7 @@ mod tests {
 
         let buf = shared_buffer(2 * SECTOR_SIZE);
         chan.add_read(0, 2, buf.clone(), 1);
-        chan.submit()?;
+        chan.submit();
 
         assert_eq!(spin_until_complete(&mut chan), vec![(1, false)]);
         // It failed for being short, not for never having run.
@@ -384,7 +392,7 @@ mod tests {
 
         let buf = shared_buffer(SECTOR_SIZE);
         chan.add_read(4, 1, buf.clone(), 1);
-        chan.submit()?;
+        chan.submit();
 
         assert_eq!(spin_until_complete(&mut chan), vec![(1, false)]);
         Ok(())
@@ -446,7 +454,7 @@ mod tests {
         chan.add_write(0, 1, write_buf.clone(), 1);
         chan.add_flush(2);
         assert!(chan.busy());
-        chan.submit()?;
+        chan.submit();
         assert!(chan.busy());
         let result = spin_until_complete(&mut chan);
         assert_eq!(result.len(), 2);
@@ -465,7 +473,7 @@ mod tests {
 
         chan.add_flush(1);
         assert!(chan.busy());
-        chan.submit()?;
+        chan.submit();
         let result = spin_until_complete(&mut chan);
         assert_eq!(result, vec![(1, true)]);
         Ok(())
@@ -488,7 +496,7 @@ mod tests {
         let write_buf2 = shared_buffer(SECTOR_SIZE);
         write_buf2.borrow_mut().as_mut_slice().fill(0xBBu8);
         chan.add_write(1, 1, write_buf2.clone(), 2);
-        chan.submit()?;
+        chan.submit();
         let result = spin_until_complete(&mut chan);
         assert!(result.contains(&(1, true)));
         assert!(result.contains(&(2, false)));
@@ -530,13 +538,13 @@ mod tests {
             .as_mut_slice()
             .copy_from_slice(&pattern);
         chan.add_write(0, sectors, write_buf.clone(), 1);
-        chan.submit()?;
+        chan.submit();
         let result = spin_until_complete(&mut chan);
         assert_eq!(result, vec![(1, true)]);
 
         let read_buf = shared_buffer(sectors as usize * SECTOR_SIZE);
         chan.add_read(0, sectors, read_buf.clone(), 2);
-        chan.submit()?;
+        chan.submit();
         let result = spin_until_complete(&mut chan);
         assert_eq!(result, vec![(2, true)]);
         assert_eq!(read_buf.borrow().as_slice(), pattern.as_slice());
@@ -560,7 +568,7 @@ mod tests {
         let write_buf2 = shared_buffer(sectors as usize * SECTOR_SIZE);
         write_buf2.borrow_mut().as_mut_slice().fill(0xBBu8);
         chan.add_write(sectors as u64, sectors, write_buf2.clone(), 2);
-        chan.submit()?;
+        chan.submit();
         let result = spin_until_complete(&mut chan);
         assert!(result.contains(&(1, true)));
         assert!(result.contains(&(2, false)));
@@ -586,15 +594,15 @@ mod tests {
             .as_mut_slice()
             .copy_from_slice(&pattern);
         chan_clone.add_write(0, sectors, write_buf.clone(), 1);
-        chan_clone.submit()?;
+        chan_clone.submit();
         wait_for_completion(chan_clone.as_mut(), 1, Duration::from_secs(5))?;
         chan_clone.add_flush(0);
-        chan_clone.submit()?;
+        chan_clone.submit();
         wait_for_completion(chan_clone.as_mut(), 0, Duration::from_secs(5))?;
         let mut chan = device.create_channel()?;
         let read_buf = shared_buffer(sectors as usize * SECTOR_SIZE);
         chan.add_read(0, sectors, read_buf.clone(), 2);
-        chan.submit()?;
+        chan.submit();
         wait_for_completion(chan.as_mut(), 2, Duration::from_secs(5))?;
         assert_eq!(read_buf.borrow().as_slice(), pattern.as_slice());
         Ok(())

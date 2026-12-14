@@ -43,7 +43,7 @@ mod tests {
         let mut channel = TestBlockDevice::new(1024).create_channel().unwrap();
         channel.add_read(0, 1, shared_buffer(SECTOR_SIZE), 1);
         channel.add_read(0, 1, shared_buffer(SECTOR_SIZE), 4);
-        channel.submit().unwrap();
+        channel.submit();
         wait_for_completion(channel.as_mut(), 4, std::time::Duration::from_millis(10)).unwrap();
     }
 
@@ -54,7 +54,7 @@ mod tests {
         bdev.fail_next
             .store(true, std::sync::atomic::Ordering::SeqCst);
         channel.add_read(0, 1, shared_buffer(SECTOR_SIZE), 7);
-        channel.submit().unwrap();
+        channel.submit();
         let err = wait_for_completion(channel.as_mut(), 7, std::time::Duration::from_millis(10))
             .unwrap_err();
         assert!(matches!(&err, UbiblkError::IoError {

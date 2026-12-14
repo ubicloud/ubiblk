@@ -54,7 +54,7 @@ impl IoChannel for CryptIoChannel {
         self.base.add_flush(id);
     }
 
-    fn submit(&mut self) -> Result<()> {
+    fn submit(&mut self) {
         self.base.submit()
     }
 
@@ -159,7 +159,7 @@ mod tests {
         for i in 0..2 {
             buf.borrow_mut().as_mut_slice()[0..sample_data.len()].copy_from_slice(sample_data);
             channel.add_write(i, 1, buf.clone(), 12);
-            channel.submit().expect("Failed to submit write request");
+            channel.submit();
             wait_for_completion(channel.as_mut(), 12, Duration::from_secs(5)).unwrap();
         }
 
@@ -171,7 +171,7 @@ mod tests {
             let read_id = 34;
             buf.borrow_mut().as_mut_slice().fill(0);
             channel.add_read(i, 1, buf.clone(), read_id);
-            channel.submit().expect("Failed to submit read request");
+            channel.submit();
             wait_for_completion(channel.as_mut(), read_id, Duration::from_secs(5)).unwrap();
 
             assert_eq!(&buf.borrow().as_slice()[0..sample_data.len()], sample_data);
@@ -183,7 +183,7 @@ mod tests {
 
         let flush_id = 56;
         channel.add_flush(flush_id);
-        channel.submit().expect("Failed to submit flush request");
+        channel.submit();
         assert!(channel.busy());
         wait_for_completion(channel.as_mut(), flush_id, Duration::from_secs(5)).unwrap();
         assert!(!channel.busy());
@@ -239,14 +239,14 @@ mod tests {
         let buf = shared_buffer(SECTOR_SIZE);
         buf.borrow_mut().as_mut_slice()[0..5].copy_from_slice(b"Hello");
         channel.add_write(0, 1, buf.clone(), 1);
-        channel.submit().unwrap();
+        channel.submit();
         assert_eq!(channel.poll(), vec![(1, true)]);
 
         // read the data back using the cloned device
         let mut clone_channel = bdev_clone.create_channel().unwrap();
         let read_buf = shared_buffer(SECTOR_SIZE);
         clone_channel.add_read(0, 1, read_buf.clone(), 2);
-        clone_channel.submit().unwrap();
+        clone_channel.submit();
         assert_eq!(clone_channel.poll(), vec![(2, true)]);
         assert_eq!(&read_buf.borrow().as_slice()[0..5], b"Hello");
     }
